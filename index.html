@@ -2,6 +2,8 @@
 <html lang="nb">
 <head>
 <meta charset="utf-8">
+<!-- CSP: blocks injected external scripts (only self + the pinned jsdelivr scanner run), plugins, frames, and network exfil channels -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; media-src 'self' blob: data:; img-src 'self' data:; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#10b981">
 <meta name="mobile-web-app-capable" content="yes">
@@ -246,7 +248,8 @@ function loadList(){
     // de-duplicate by code so codeSet (a Set) can never disagree with items
     const seen=new Set(), out=[];
     for(const x of arr){
-      if(x && typeof x.code==="string" && !seen.has(x.code)){ seen.add(x.code); out.push(x); }
+      // isValidSscc: blocks poisoned/corrupt localStorage entries from re-entering on load
+      if(x && typeof x.code==="string" && isValidSscc(x.code) && !seen.has(x.code)){ seen.add(x.code); out.push(x); }
     }
     return out;
   }catch(e){
@@ -293,6 +296,7 @@ function render(newCode){
     const li=document.createElement("li");
     if(it.code===newCode) li.className="new";
     const idx=document.createElement("span"); idx.className="idx"; idx.textContent=(k+1)+".";
+    // SECURITY: keep textContent here (never innerHTML) — codes are untrusted input; innerHTML would turn a crafted "code" into live markup (XSS)
     const code=document.createElement("span"); code.className="code"; code.textContent=it.code;
     const src=document.createElement("span"); src.className="src"; src.textContent=it.source||"scan";
     const del=document.createElement("button"); del.className="del"; del.textContent="×";
@@ -313,6 +317,7 @@ function removeAt(k){
 
 /* ====================== add / decode pipeline ====================== */
 function addCode(code, source){
+  if(!isValidSscc(code)) return "invalid"; // last line of defense: blocks storing unvalidated codes (console calls, extension scripts, future caller bugs)
   if(codeSet.has(code)) return "dup";
   items.push({code, source:source||"scan", t:Date.now()});
   codeSet.add(code);
@@ -331,6 +336,8 @@ function onDecode(code){
   const res=addCode(code,"scan");
   if(res==="dup"){
     beep(320,0.16); vibe([30,40,30]); toast("Allerede skannet","dup");
+  }else if(res==="invalid"){ // addCode guard tripped — unreachable from this path (extractSSCC already validates), kept as defense in depth
+    beep(320,0.16); vibe([30,40,30]); toast("Avvist: ugyldig kontrollsiffer","err");
   }else{
     beep(880,0.08); vibe(60); flashOn();
     if(res==="added_unsaved"){
@@ -377,6 +384,8 @@ function loadZXing(){
   return new Promise((res,rej)=>{
     const sc=document.createElement("script");
     sc.src="https://cdn.jsdelivr.net/npm/@zxing/browser@0.2.0/umd/zxing-browser.min.js";
+    sc.integrity="sha384-HRtzk9lZgkbSgvUyQrnfC/GxiXZgwaNyD7hC9wcXlsBpDhkS80ISl73juef2FRuf"; // SRI: blocks a tampered/compromised CDN — on mismatch the browser refuses the script and onerror below fires
+    sc.crossOrigin="anonymous"; // required for SRI checks on cross-origin scripts
     sc.onload=()=>res(window.ZXingBrowser);
     sc.onerror=()=>rej(new Error("Could not load the scanner library (no internet?)"));
     document.head.appendChild(sc);
@@ -581,6 +590,7 @@ function manualAdd(){
   if(!sscc){ toast("Ugyldig SSCC (sjekk de 18 sifrene)","err"); return; }
   const res=addCode(sscc,"typed");
   if(res==="dup"){ toast("Allerede i listen","dup"); }
+  else if(res==="invalid"){ toast("Ugyldig SSCC (sjekk de 18 sifrene)","err"); } // addCode guard — defense in depth behind the extractor's own validation
   else{
     beep(880,0.08); vibe(60); flashOn();
     if(res==="added_unsaved"){
