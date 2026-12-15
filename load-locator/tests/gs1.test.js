@@ -1,0 +1,153 @@
+// Run: node tests/gs1.test.js
+"use strict";
+const assert = require("assert");
+const G = require("../gs1.js");
+
+let n = 0;
+const t = (name, fn) => { fn(); n++; console.log("ok -", name); };
+
+// Numbers read off real labels (all printed with valid check digits).
+const GINC = ["70703070407966080", "70705591006067865", "70706400117412602", "70727320763391454"];
+const SSCC = ["370201511027491654", "370265910010832654", "370727320731392453", "373402395000014447"];
+
+t("check digits of real label numbers", () => {
+  for (const x of [...GINC, ...SSCC]) assert.ok(G.isValidNumber(x), x);
+  assert.ok(!G.isValidNumber("70703070407966081"));
+  assert.ok(!G.isValidNumber("7070307040796608"));   // 16 digits
+  assert.ok(!G.isValidNumber("70703070407966080 ")); // must be digits only
+});
+
+t("parse GS1-128 consignment barcode in every scanner form", () => {
+  for (const raw of ["40170703070407966080", "]C140170703070407966080", "(401)70703070407966080",
+                     "(401) 70703070407966080", "\x1D40170703070407966080"]) {
+    const c = G.parseScan(raw);
+    assert.deepStrictEqual(c, [{ type: "consignment", value: "70703070407966080", open: false }], raw);
+  }
+});
+
+t("parse SSCC barcode forms", () => {
+  for (const raw of ["00370201511027491654", "]C100370201511027491654", "(00)370201511027491654", "(00) 370201511027491654"]) {
+    const c = G.parseScan(raw);
+    assert.deepStrictEqual(c, [{ type: "sscc", value: "370201511027491654", open: false }], raw);
+  }
+});
+
+t("plain Code 128 of the bare number (Toten paper label)", () => {
+  assert.deepStrictEqual(G.parseScan("70705591006067865"), [{ type: "plain", value: "70705591006067865", open: false }]);
+  assert.deepStrictEqual(G.parseScan("373402395000014447"), [{ type: "plain", value: "373402395000014447", open: false }]);
+  assert.deepStrictEqual(G.parseScan("7070 5591 0060 67865"), [{ type: "plain", value: "70705591006067865", open: false }]);
+});
+
+t("barcodes that can't hold the number are ignored", () => {
+  assert.deepStrictEqual(G.parseScan("4202760"), []);                              // (420)2760
+  assert.deepStrictEqual(G.parseScan("(420)2050"), []);
+  assert.deepStrictEqual(G.parseScan("021705804011700415270601\x1D3748"), []);   // (02)(15)(37)
+  assert.deepStrictEqual(G.parseScan("10161126"), []);                             // (10) batch
+  assert.deepStrictEqual(G.parseScan("70705591006067866"), []);                    // bad check digit
+  assert.deepStrictEqual(G.parseScan(""), []);
+  assert.deepStrictEqual(G.parseScan(null), []);
+});
+
+// index the way the app builds it: last 7 digits -> [entries]
+const mkIndex = (pairs) => {
+  const idx = new Map();
+  for (const [n, loc] of pairs) { const k = G.keyOf(n); idx.set(k, (idx.get(k) || []).concat({ n, loc })); }
+  return idx;
+};
+const locOf = (hit) => (hit ? hit.entries.map((e) => e.loc).join("|") : null);
+
+t("401 followed by more data without separator is 'open' and still matched", () => {
+  const c = G.parseScan("40170703070407966080420" + "2050"); // separators stripped
+  assert.strictEqual(c.length, 1);
+  assert.strictEqual(c[0].open, true);
+  const hit = G.lookup(c, mkIndex([["70703070407966080", "B6"]]));
+  assert.strictEqual(locOf(hit), "B6");
+  assert.strictEqual(hit.number, "70703070407966080");
+});
+
+t("401 with separator then another AI", () => {
+  const c = G.parseScan("]C140170703070407966080\x1D4202050");
+  assert.deepStrictEqual(c, [{ type: "consignment", value: "70703070407966080", open: false }]);
+});
+
+t("combined barcode: SSCC after fixed-length fields", () => {
+  const c = G.parseScan("(02)17058040117004(15)270601(00)370201511027491654");
+  assert.deepStrictEqual(c.map((x) => x.value), ["370201511027491654"]);
+});
+
+t("lookup matches exact numbers, misses unknown ones", () => {
+  const idx = mkIndex([["70705591006067865", "C2"], ["370265910010832654", "A1"]]);
+  assert.strictEqual(locOf(G.lookup(G.parseScan("(401)70705591006067865"), idx)), "C2");
+  assert.strictEqual(locOf(G.lookup(G.parseScan("70705591006067865"), idx)), "C2");
+  assert.strictEqual(locOf(G.lookup(G.parseScan("(00)370265910010832654"), idx)), "A1");
+  assert.strictEqual(G.lookup(G.parseScan("(401)70703070407966080"), idx), null);
+});
+
+t("last-7 matching: a partial read from a cut-off photo matches the full label", () => {
+  // photo cut off the start: only "03078000176998" was read (its last 7: 0176998)
+  const idx = mkIndex([["03078000176998", "B6"]]);
+  assert.strictEqual(locOf(G.lookup(G.parseScan("(401)70703078000176998"), idx)), "B6");
+  // a misread start doesn't matter either
+  const idx2 = mkIndex([["20703070407597789", "C1"]]);
+  assert.strictEqual(locOf(G.lookup(G.parseScan("(401)70703070407597789"), idx2)), "C1");
+});
+
+t("last-7 matching: two different complete numbers with the same ending don't match", () => {
+  const idx = mkIndex([["70703078000176998", "B6"]]);
+  // build a different VALID 17-digit number that also ends in 0176998
+  let other = null;
+  for (let d = 0; d <= 9 && !other; d++) { const x = "7072732" + d + "00" + "0176998"; if (G.isValidNumber(x)) other = x; }
+  assert.ok(other && other !== "70703078000176998" && G.keyOf(other) === "0176998", "found a colliding valid number");
+  assert.strictEqual(G.lookup(G.parseScan("(401)" + other), idx), null);
+  assert.strictEqual(G.sameShipment(other, "70703078000176998"), false);
+  assert.strictEqual(G.sameShipment("03078000176998", "70703078000176998"), true);
+});
+
+t("typed tail: 7 digits find the number; ambiguity shows every location", () => {
+  const idx = mkIndex([["70703078000176998", "B6"], ["70705591006067865", "C2"]]);
+  assert.strictEqual(locOf(G.lookup([{ type: "tail", value: "0176998" }], idx)), "B6");
+  assert.strictEqual(locOf(G.lookup([{ type: "tail", value: "006067865" }], idx)), "C2");
+  assert.strictEqual(G.lookup([{ type: "tail", value: "1234567" }], idx), null);
+  const amb = mkIndex([["11111110176998", "B6"], ["22222220176998", "A3"]]); // two partial reads, same ending
+  assert.strictEqual(locOf(G.lookup([{ type: "tail", value: "0176998" }], amb)), "B6|A3");
+});
+
+t("isUsable: full valid numbers or 7-16 digit partial reads only", () => {
+  assert.ok(G.isUsable("70703078000176998"));
+  assert.ok(G.isUsable("0176998"));
+  assert.ok(!G.isUsable("176998"));             // 6 digits: too short
+  assert.ok(!G.isUsable("70703078000176999"));  // 17 digits with wrong check digit
+  assert.ok(!G.isUsable("abc1234567"));
+});
+
+t("OCR token normalisation", () => {
+  assert.strictEqual(G.digitToken("70703078000176998"), "70703078000176998");
+  assert.strictEqual(G.digitToken(")3078010310306"), "3078010310306");
+  assert.strictEqual(G.digitToken("7O7O3O78000176998"), "70703078000176998"); // O for 0
+  assert.strictEqual(G.digitToken("15.12.2026"), null);
+  assert.strictEqual(G.digitToken("GARDERMOEN"), null);
+  assert.strictEqual(G.digitToken("NO"), null);
+});
+
+const W = (text, x0, y0, x1, y1) => ({ text, bbox: { x0, y0, x1, y1 } });
+
+t("OCR lines -> valid numbers, split tokens joined, order number above", () => {
+  const lines = [
+    { words: [W("1", 10, 100, 20, 120), W("2174418", 120, 100, 260, 120), W("Coolingpartner", 300, 100, 500, 120)] },
+    { words: [W("707030780", 10, 130, 180, 150), W("00176998", 186, 130, 330, 150), W("NO", 360, 130, 390, 150), W("3474", 400, 130, 460, 150)] },
+    { words: [W("70703078010386685", 10, 200, 330, 220)] },  // last digit misread
+  ];
+  const c = G.candidatesFromLines(lines);
+  assert.strictEqual(c.length, 2);
+  assert.deepStrictEqual([c[0].digits, c[0].valid], ["70703078000176998", true]);
+  assert.strictEqual(G.orderAbove(c[0], lines), "2174418");
+  assert.deepStrictEqual([c[1].digits, c[1].valid], ["70703078010386685", false]);
+});
+
+t("stray digit glued to a number is trimmed when the rest is valid", () => {
+  const lines = [{ words: [W("170703078000176998", 0, 0, 300, 20)] }];
+  const c = G.candidatesFromLines(lines);
+  assert.deepStrictEqual([c[0].digits, c[0].valid], ["70703078000176998", true]);
+});
+
+console.log(`\n${n} tests passed`);

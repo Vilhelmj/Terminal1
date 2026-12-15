@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- CSP: only this site's own files run; no third-party scripts, no outgoing network calls -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Load Locator</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header>
+  <h1>Load Locator<small>loading list → location → scan</small></h1>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="scan" class="active" id="tabbtn-scan">Scan</button>
+    <button role="tab" data-tab="todo" id="tabbtn-todo">Not scanned <span class="badge" id="todoCount">0</span></button>
+    <button role="tab" data-tab="add" id="tabbtn-add">Add list</button>
+    <button role="tab" data-tab="saved" id="tabbtn-saved">Saved <span class="badge" id="savedCount">0</span></button>
+  </nav>
+</header>
+
+<main>
+  <!-- ============================ SCAN ============================ -->
+  <section id="tab-scan" class="tab">
+    <div id="result" class="result idle" aria-live="polite">
+      <div class="r-label" id="rLabel">Ready</div>
+      <div class="r-loc" id="rLoc">Scan a label</div>
+      <div class="r-info" id="rInfo">Point the camera at the consignment barcode, “(401) 707…”.</div>
+    </div>
+
+    <div class="camera-wrap" id="camWrap">
+      <video id="video" playsinline muted></video>
+      <div class="reticle hidden" id="reticle"></div>
+      <div class="flash" id="flash"></div>
+      <div class="cam-controls"><button class="icon" id="torchBtn" hidden title="Flashlight">🔦</button></div>
+    </div>
+    <div id="status" class="status">Tap “Start camera” and point it at the barcode.</div>
+
+    <div class="row">
+      <button class="primary" id="startBtn">Start camera</button>
+      <button id="stopBtn" hidden>Stop</button>
+    </div>
+
+    <form class="manual" id="findForm" autocomplete="off">
+      <input id="findInput" type="text" inputmode="numeric" maxlength="40" placeholder="Or type the last 7 digits">
+      <button type="submit">Find</button>
+    </form>
+
+    <h2 class="sub" id="recentTitle" hidden>Recent scans</h2>
+    <ol id="recent" class="plain-list"></ol>
+  </section>
+
+  <!-- ========================= NOT SCANNED ========================= -->
+  <section id="tab-todo" class="tab" hidden>
+    <div id="todoSummary" class="todo-summary"></div>
+    <div id="todoGroups"></div>
+    <div class="row"><button id="todoShareBtn" hidden>Share this list</button></div>
+    <p class="hint small">A number counts as scanned when its label is scanned (or its digits are typed) on the Scan tab. Use “Mark ✓” for a label that can't be scanned; undo it in Saved.</p>
+  </section>
+
+  <!-- ========================== ADD LIST ========================== -->
+  <section id="tab-add" class="tab" hidden>
+    <div id="addWork">
+      <p class="hint">Photograph the loading list. Keep the column of long numbers in the picture, flat and in focus — the <b>last 7 digits</b> of each number are what matter. Add more pages if the list has several.</p>
+      <div class="row">
+        <label class="btn primary big" for="photoInput">📷 Take photo of page</label>
+        <label class="btn" for="galleryInput">🖼 From gallery</label>
+      </div>
+      <input id="photoInput" type="file" accept="image/*" capture="environment" hidden>
+      <input id="galleryInput" type="file" accept="image/*" multiple hidden>
+
+      <ol id="pages" class="pages"></ol>
+
+      <div id="draftBox" hidden>
+        <h2 class="sub"><span id="draftTitle">Numbers found</span></h2>
+        <ol id="draft" class="draft"></ol>
+      </div>
+
+      <form class="manual" id="addNumForm" autocomplete="off">
+        <input id="addNumInput" type="text" inputmode="numeric" maxlength="40" placeholder="Add a number by hand (last 7 digits is enough)">
+        <button type="submit">Add</button>
+      </form>
+
+      <div class="sticky-actions" id="draftActions" hidden>
+        <button id="discardDraftBtn">Discard</button>
+        <button class="primary" id="chooseLocBtn">Choose location</button>
+      </div>
+    </div>
+
+    <div id="addDone" class="done" hidden>
+      <div class="done-tick">✓</div>
+      <div id="addDoneText"></div>
+      <div class="row">
+        <button id="addAnotherBtn">Add another list</button>
+        <button class="primary" id="goScanBtn">Go to scan</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================== SAVED ============================ -->
+  <section id="tab-saved" class="tab" hidden>
+    <form class="manual" id="searchForm" autocomplete="off" role="search">
+      <input id="searchInput" type="search" placeholder="Search number, order or location">
+    </form>
+    <ol id="lists" class="lists"></ol>
+
+    <h2 class="sub">Location buttons</h2>
+    <p class="hint small">These appear when you choose a location. Removing one here does not change saved lists.</p>
+    <ul id="locManage" class="chips"></ul>
+
+    <div class="danger-zone">
+      <span class="dz-label">Danger zone</span>
+      <button id="clearAllBtn">Delete all saved lists</button>
+    </div>
+  </section>
+</main>
+
+<!-- Location picker -->
+<dialog id="locDialog">
+  <form method="dialog" class="loc-form" id="locForm" autocomplete="off">
+    <h2 id="locTitle">Choose location</h2>
+    <p class="hint small" id="locSub"></p>
+    <div class="loc-grid" id="locGrid"></div>
+    <div class="manual">
+      <input id="newLocInput" type="text" maxlength="40" placeholder="New location, e.g. B6 or Ramp 3">
+      <button class="primary" id="newLocBtn" value="new">Save</button>
+    </div>
+    <button id="locCancel" value="cancel" class="ghost">Cancel</button>
+  </form>
+</dialog>
+
+<div id="toast" role="status"></div>
+
+<script src="gs1.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
