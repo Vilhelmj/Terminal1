@@ -235,6 +235,36 @@
     }
   }
 
+  /** Like orderAbove, but returns the word itself ({text, bbox}) or null. */
+  function orderWordAbove(cand, lines) {
+    const b = cand.bbox, h = Math.max(1, b.y1 - b.y0);
+    let best = null, bestDy = Infinity;
+    for (const line of lines) for (const w of line.words || []) {
+      const t = String(w.text).replace(/[^0-9]/g, "");
+      if (!/^\d{6,9}$/.test(t) || t.length !== String(w.text).replace(/[^0-9A-Za-z]/g, "").length) continue;
+      const wb = w.bbox, dy = b.y0 - wb.y1;
+      if (dy < -0.4 * h || dy > 1.5 * h || wb.x1 < b.x0 || wb.x0 > b.x1) continue;
+      if (dy < bestDy) { bestDy = dy; best = w; }
+    }
+    return best;
+  }
+
+  /** Edit distance (small strings only). */
+  function editDistance(a, b) {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i].concat(new Array(b.length).fill(0)));
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    return d[a.length][b.length];
+  }
+  /** Does an OCR'd word look like the given column heading? ("Kolli" read as "Koll", "Kolh", …) */
+  function looksLike(text, heading) {
+    const t0 = String(text).toLowerCase().replace(/[^a-zæøå]/g, "");
+    // OCR often merges "li" into "h" ("Kolli" -> "Kolh")
+    return [t0, t0.replace(/h/g, "li")].some((t) =>
+      t.length >= heading.length - 1 && t.length <= heading.length + 1 && editDistance(t, heading) <= 1);
+  }
+
   /**
    * Order number ("Oppdrag", 6–8 digits) printed just above a consignment number
    * in the same column. Returns the string or "".
@@ -254,8 +284,98 @@
     return best || "";
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Count columns ("Kolli", "Paller") on the loading list                 */
+  /* ------------------------------------------------------------------ */
+  function cleanCell(t) {
+    // count cells can be underlined or catch a stray mark: "1_", "_65", "|11"
+    let s = String(t).replace(/^[_\-—=~.,:;'"`|]+|[_\-—=~.,:;'"`|]+$/g, "");
+    s = s.replace(/[Il|]/g, "1").replace(/[Oo]/g, "0").replace(/S/g, "5");
+    return s;
+  }
+  const mid = (b) => [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2];
+  /** Least-squares slope dx/dy through points [y, x] (0 when it can't be estimated). */
+  function slopeXY(pts) {
+    if (pts.length < 3) return 0;
+    const n = pts.length, my = pts.reduce((s, p) => s + p[0], 0) / n, mx = pts.reduce((s, p) => s + p[1], 0) / n;
+    let num = 0, den = 0;
+    for (const [y, x] of pts) { num += (y - my) * (x - mx); den += (y - my) * (y - my); }
+    const s = den ? num / den : 0;
+    return Math.abs(s) < 0.2 ? s : 0; // more than ~11° of tilt: don't trust it
+  }
+
+  /**
+   * For each candidate row (a long number with its bbox), read the small whole number
+   * printed in the column whose header matches `headerRe` (e.g. /^kolli$/i).
+   * The column follows the page's tilt, estimated from the left edges of the long
+   * numbers. Returns an array (same order as cands) of integers or null.
+   * `neighbourRes` are headers of the columns next to it; they narrow the search.
+   */
+  function columnValues(lines, headerRe, cands, neighbourRes) {
+    if (!cands.length) return [];
+    const words = [];
+    for (const l of lines) for (const w of l.words || []) words.push(w);
+    const top = Math.min(...cands.map((c) => c.bbox.y0));
+    const heads = words.filter((w) => headerRe.test(String(w.text).replace(/[^A-Za-zÆØÅæøå.]/g, "")) && w.bbox.y1 <= top + 5);
+    if (!heads.length) return cands.map(() => null);
+    const H = heads.sort((a, b) => b.bbox.y1 - a.bbox.y1)[0];   // the header just above the rows
+    const [hx, hy] = mid(H.bbox), hw = H.bbox.x1 - H.bbox.x0, hh = H.bbox.y1 - H.bbox.y0;
+    const s = slopeXY(cands.map((c) => [mid(c.bbox)[1], c.bbox.x0])); // page tilt, dx/dy
+    let tol = Math.max(0.9 * hw, 2 * hh);
+    for (const w of words) {
+      if (w === H || !(neighbourRes || []).some((r) => r.test(String(w.text).replace(/[^A-Za-zÆØÅæøå.]/g, "")))) continue;
+      const [wx, wy] = mid(w.bbox);
+      if (Math.abs(wy - hy) < 3 * hh && Math.abs(wx - hx) > 0.3 * hw) tol = Math.min(tol, 0.5 * Math.abs(wx - hx));
+    }
+    return cands.map((c) => {
+      const h = Math.max(1, c.bbox.y1 - c.bbox.y0), [ncx, ncy] = mid(c.bbox);
+      const ex = hx + s * (ncy - hy);                 // where the column is at this row's height
+      let best = null, bestScore = Infinity;
+      for (const w of words) {
+        const t = cleanCell(w.text);
+        if (!/^\d{1,3}$/.test(t)) continue;
+        const [wx, wy] = mid(w.bbox);
+        const dx = wx - ex;
+        if (Math.abs(dx) > tol) continue;
+        const yRow = ncy - s * (wx - ncx);            // the number's line carried across the row
+        const dy = wy - yRow;                         // <0: above (the row's first line)
+        if (dy < -2.1 * h || dy > 0.7 * h) continue;
+        const score = Math.abs(dx) / tol + Math.abs(dy + 0.7 * h) / h * 0.3;
+        if (score < bestScore) { bestScore = score; best = t; }
+      }
+      const v = best == null ? null : parseInt(best, 10);
+      return v >= 1 && v <= 999 ? v : null;
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Counting colli/pallets per number                                     */
+  /* item: { n, o, c (expected count, default 1), cs ('kolli'|'paller'|''),  */
+  /*         sc: [{t, id}] scans (id = the label's SSCC when seen), s (time  */
+  /*         all were scanned) }                                          */
+  /* ------------------------------------------------------------------ */
+  const need = (it) => (it.c > 0 ? it.c : 1);
+  const got = (it) => (Array.isArray(it.sc) ? it.sc.length : it.s ? need(it) : 0);
+  const complete = (it) => got(it) >= need(it);
+  /** Record one scan. id = the label's SSCC if known. Returns 'added' | 'dup' | 'full'. */
+  function addScan(it, id, now) {
+    now = now || Date.now();
+    if (!Array.isArray(it.sc)) it.sc = it.s ? Array.from({ length: need(it) }, () => ({ t: it.s, id: "" })) : [];
+    if (id && it.sc.some((x) => x.id === id)) return "dup";
+    // already complete and this label can't be told apart from the counted ones: don't count again
+    if (complete(it) && !id) return "full";
+    it.sc.push({ t: now, id: id || "" });
+    if (complete(it) && !it.s) it.s = now;
+    return "added";
+  }
+  function undoScan(it) {
+    if (!Array.isArray(it.sc)) it.sc = it.s ? Array.from({ length: need(it) }, () => ({ t: it.s, id: "" })) : [];
+    it.sc.pop();
+    if (!complete(it)) delete it.s;
+  }
+
   const api = { TAIL, checkDigit, isValidNumber, kindOf, keyOf, isUsable, sameShipment, parseScan, lookup, displayNumber,
-    digitToken, candidatesFromLines, orderAbove };
+    digitToken, candidatesFromLines, orderAbove, orderWordAbove, looksLike, slopeXY, columnValues, cleanCell, need, got, complete, addScan, undoScan };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.GS1 = api;
 })(typeof self !== "undefined" ? self : this);

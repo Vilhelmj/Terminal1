@@ -213,3 +213,17 @@ dialog h2{margin:0 0 4px; font-size:19px}
 .tailnum .head{color:var(--muted)}
 .tailnum b{color:var(--txt); font-weight:800}
 .todo-list button{padding:8px 9px}
+
+/* ---------- kolli counts ---------- */
+.result{position:relative}
+.r-count{position:absolute; top:12px; right:14px; font-size:44px; font-weight:800; line-height:1; color:#eafff7;
+  background:rgba(0,0,0,.25); border-radius:12px; padding:8px 12px; font-variant-numeric:tabular-nums}
+.draft .cnt{flex:0 0 auto; padding:6px 9px; font-size:13px; font-weight:700; white-space:nowrap}
+.draft .cnt.unsure{color:var(--warn); border-color:#6b4a12}
+.todo-num{flex:1; min-width:0; display:flex; flex-direction:column; background:transparent; border:none; padding:0;
+  text-align:left; color:inherit; font:inherit}
+.tick.wide{width:auto; min-width:44px; padding:0 8px; font-size:13px; color:var(--txt)}
+.tick.wide.on{color:#022}
+.it-count{font-size:56px; font-weight:800; text-align:center; margin:8px 0 0; font-variant-numeric:tabular-nums}
+.it-unit{text-align:center; color:var(--muted); margin-bottom:6px}
+.result.has-count .r-label{padding-right:100px}

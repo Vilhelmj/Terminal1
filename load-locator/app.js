@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.2.0"; // keep in step with sw.js VERSION and the ?v= in index.html
+const APP_VERSION = "1.3.0"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -74,7 +74,13 @@ function loadDb() {
         .filter((it) => it && typeof it.n === "string" && G.isUsable(it.n)) // never let corrupt entries back in
         .map((it) => {
           const x = { n: it.n, o: /^\d{1,10}$/.test(it.o || "") ? it.o : "" };
-          if (Number(it.s) > 0) x.s = Number(it.s); // when its label was scanned
+          const c = Number(it.c);
+          if (Number.isInteger(c) && c >= 1 && c <= 999) x.c = c;                 // labels to expect (kolli)
+          if (["kolli", "paller", "manual"].includes(it.cs)) x.cs = it.cs;
+          if (Array.isArray(it.sc)) x.sc = it.sc.filter((r) => r && Number(r.t) > 0).slice(0, 2000)
+            .map((r) => ({ t: Number(r.t), id: /^\d{18}$/.test(r.id || "") ? r.id : "" })); // each label scan
+          if (Number(it.s) > 0) x.s = Number(it.s);                                 // when all were scanned
+          if (x.sc) { if (G.complete(x) && !x.s) x.s = x.sc[x.sc.length - 1].t; if (!G.complete(x)) delete x.s; }
           return x;
         });
       const loc = cleanStr(L.loc, 40);
@@ -98,7 +104,7 @@ function rebuildIndex() {
     const k = G.keyOf(it.n), arr = index.get(k) || [];
     arr.push({ n: it.n, loc: L.loc, o: it.o, t: L.t, listId: L.id, size: L.items.length, item: it });
     index.set(k, arr);
-    if (!it.s) todo++;
+    todo += Math.max(0, G.need(it) - G.got(it));
   }
   $("savedCount").textContent = db.lists.length;
   $("todoCount").textContent = todo;
@@ -107,11 +113,14 @@ function rebuildIndex() {
 /** Scanned / total for every number saved at a location (all its lists). */
 function locProgress(loc) {
   let done = 0, total = 0;
-  for (const L of db.lists) if (L.loc === loc) for (const it of L.items) { total++; if (it.s) done++; }
+  for (const L of db.lists) if (L.loc === loc) for (const it of L.items) { total += G.need(it); done += Math.min(G.got(it), G.need(it)); }
   return { done, total };
 }
 /** How a stored number is shown: a partial read shows only its trusted last 7 digits. */
 function showNum(n) { return G.isValidNumber(n) ? n : "…" + G.keyOf(n); }
+/** "kolli" or "pallet(s)" — what the count of this number is counting. */
+function unit(it, n) { return it.cs === "paller" ? (n === 1 ? "pallet" : "pallets") : "kolli"; }
+function countText(it) { return `${G.got(it)}/${G.need(it)} ${unit(it, G.need(it))}`; }
 function persist() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); return true; }
   catch (e) { toast("Could not save on this phone (storage full or blocked)!", "err", 5000); return false; }
@@ -144,8 +153,9 @@ document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => sho
 /* ================================ SCAN ================================ */
 const resultEl = $("result");
 let recent = [];
-function setResult(kind, label, loc, info) {
-  resultEl.className = "result " + kind;
+function setResult(kind, label, loc, info, count) {
+  $("rCount").hidden = !count; $("rCount").textContent = count || "";
+  resultEl.className = "result " + kind + (count ? " has-count" : "");
   void resultEl.offsetWidth; resultEl.classList.add("pulse");
   $("rLabel").textContent = label;
   $("rLoc").textContent = loc;
@@ -153,28 +163,55 @@ function setResult(kind, label, loc, info) {
   $("rInfo").textContent = info;
 }
 function kindName(n) { return n.length === 18 ? "SSCC" : n.length === 17 ? "Consignment" : "Number"; }
-function showFound(hit) {
+// The last counted label, so its pallet ID (SSCC) can be attached when the camera reads
+// it a moment later (the phone may read the label's two barcodes in different frames).
+let lastCount = null;
+function showFound(hit, id) {
   const es = hit.entries.slice().sort((a, b) => b.t - a.t);
   const locs = [...new Set(es.map((e) => e.loc))];
-  if (locs.length === 1) {
-    const e = es[0];
-    // mark it as scanned (it has been found and is going to its location)
-    const before = es.map((x) => x.item.s || 0).filter(Boolean).sort((a, b) => a - b)[0] || 0;
-    if (!before) { const now = Date.now(); for (const x of es) x.item.s = now; persist(); rebuildIndex(); }
-    const pr = locProgress(e.loc);
-    const lines = [kindName(hit.number) + " " + showNum(hit.number)];
-    if (!G.isValidNumber(e.n)) lines.push("Matched on the last " + G.TAIL + " digits");
-    if (e.o) lines.push("Order " + e.o);
-    lines.push((before ? "Already scanned " + fmtTime(before) : "✓ Marked as scanned") +
-      ` · ${e.loc}: ${pr.done} of ${pr.total} scanned` + (pr.done === pr.total ? " — all done!" : ""));
-    setResult("found", before ? "Location (scanned before)" : "Location", e.loc, lines.join("\n"));
-  } else {
+  if (locs.length > 1) {
     // two different saved numbers end in the same 7 digits (rare): show both, don't guess
+    lastCount = null;
     setResult("found", locs.length + " possible locations", locs.join(" / "),
       "Saved numbers ending in " + G.keyOf(hit.number) + ":\n" + es.map((e) => showNum(e.n) + " → " + e.loc).join("\n") +
-      "\nNot marked as scanned — mark the right one in “Not scanned”.");
+      "\nNot counted — count the right one in “Not scanned”.");
+    addRecent(locs.join(" / "), showNum(hit.number));
+    return;
   }
-  addRecent(locs.join(" / "), showNum(hit.number));
+  const e = es[0], it = e.item;
+  const res = G.addScan(it, id || "");
+  if (res === "added") { persist(); rebuildIndex(); }
+  lastCount = { hit, e, it, rec: res === "added" ? it.sc[it.sc.length - 1] : null, t: Date.now() };
+  renderFound(hit, e, res);
+}
+function renderFound(hit, e, res) {
+  const it = e.item, n = G.need(it), k = G.got(it), u = unit(it, n), pr = locProgress(e.loc);
+  const lines = [kindName(hit.number) + " " + showNum(hit.number)];
+  if (!G.isValidNumber(e.n)) lines.push("Matched on the last " + G.TAIL + " digits");
+  if (e.o) lines.push("Order " + e.o);
+  let status;
+  if (res === "dup") status = n === 1 ? "Already scanned " + fmtTime(it.s || Date.now()) : `Already counted this label · ${Math.min(k, n)} of ${n} ${u} found`;
+  else if (res === "full") status = n === 1 ? "Already scanned " + fmtTime(it.s) : `Already scanned · all ${n} ${u} found`;
+  else if (k > n) status = `⚠ ${k} scanned, but the list says ${n} — check the count`;
+  else if (n === 1) status = "✓ Scanned";
+  else if (k < n) status = `${u === "kolli" ? "Kolli" : "Pallet"} ${k} of ${n} · ${n - k} more to find`;
+  else status = `✓ All ${n} ${u} found`;
+  lines.push(status, `${e.loc}: ${pr.done} of ${pr.total} scanned` + (pr.done >= pr.total ? " — all done!" : ""));
+  setResult("found", res === "added" ? "Location" : "Location (scanned before)", e.loc, lines.join("\n"),
+    n > 1 || k > n ? `${k}/${n}` : null);
+  addRecent(e.loc, showNum(hit.number) + (n > 1 ? `  ${k}/${n}` : ""));
+}
+/** The camera read a label's pallet ID right after counting its consignment barcode. */
+function attachSscc(id) {
+  const lc = lastCount;
+  if (!lc || !lc.rec || lc.rec.id || !lc.it.sc) return;
+  if (lc.it.sc.some((x) => x !== lc.rec && x.id === id)) {
+    // this exact label was counted before: take the extra count back
+    lc.it.sc.splice(lc.it.sc.indexOf(lc.rec), 1);
+    if (!G.complete(lc.it)) delete lc.it.s;
+    lc.rec = null; persist(); rebuildIndex();
+    renderFound(lc.hit, lc.e, "dup"); beep(440, 0.12);
+  } else { lc.rec.id = id; persist(); }
 }
 function showNotFound(d) {
   const hint = d.type === "sscc"
@@ -196,31 +233,63 @@ function addRecent(loc, num) {
 }
 
 // Decide what to show for the barcodes seen in one camera frame (or one typed value).
-let lastKey = null, lastSeen = 0, lastFoundAt = 0, pendingNF = null;
+// The label in front of the camera: { key (last 7 digits of its consignment number),
+// sscc (its pallet ID, once read), t (last time either of its barcodes was seen) }.
+// Several kolli of one shipment share the consignment number but each has its own
+// pallet ID, so a different pallet ID means a new label to count.
+let lastLabel = null, recentSscc = null, lastNF = null, lastFoundAt = 0, pendingNF = null;
+const IN_VIEW_MS = 1500;
 function handleRaws(raws, fromCamera) {
   let cands = [];
   for (const r of raws) cands = cands.concat(G.parseScan(r));
   if (!cands.length) return false;
-  const hit = G.lookup(cands, index);
-  const shown = hit ? null : G.displayNumber(cands);
-  const key = hit ? "F" + G.keyOf(hit.number) : "N" + shown.value;
   const now = Date.now();
-  if (fromCamera) {
-    const same = key === lastKey && now - lastSeen < 4000; // label still in view: stay quiet
-    lastSeen = now;
-    if (same) return true;
-  }
+  const frameSscc = fromCamera ? (cands.find((c) => c.type === "sscc") || {}).value || null : null;
+  const hit = G.lookup(cands.filter((c) => c.type !== "sscc"), index) || G.lookup(cands, index);
+  const inView = lastLabel && now - lastLabel.t < IN_VIEW_MS;
+
   if (hit) {
-    if (pendingNF) { clearTimeout(pendingNF); pendingNF = null; }
-    lastKey = key; lastFoundAt = now;
-    showFound(hit); beep(880, 0.09); vibe(60); flash(false);
+    if (fromCamera) {
+      const key = G.keyOf(hit.number);
+      const id = frameSscc || (hit.candidate.type === "sscc" ? hit.number : null) ||
+        (recentSscc && now - recentSscc.t < IN_VIEW_MS ? recentSscc.id : null);
+      if (inView && lastLabel.key === key && (!id || !lastLabel.sscc || lastLabel.sscc === id)) {
+        // the same label is still in view: stay quiet (and learn its pallet ID if new)
+        lastLabel.t = now;
+        if (id && !lastLabel.sscc) { lastLabel.sscc = id; attachSscc(id); }
+        return true;
+      }
+      if (pendingNF) { clearTimeout(pendingNF); pendingNF = null; }
+      lastFoundAt = now; recentSscc = null;
+      showFound(hit, id);
+      lastLabel = { key, sscc: id, t: now };
+    } else showFound(hit, null);
+    if (lastCount && lastCount.rec) { beep(880, 0.09); vibe(60); flash(false); } else { beep(440, 0.12); vibe(30); }
     return true;
+  }
+
+  if (frameSscc) {
+    // a pallet ID on its own: part of the label in view, or of the next label
+    if (inView && (!lastLabel.sscc || lastLabel.sscc === frameSscc)) {
+      lastLabel.t = now;
+      if (!lastLabel.sscc) { lastLabel.sscc = frameSscc; attachSscc(frameSscc); }
+      return true;
+    }
+    recentSscc = { id: frameSscc, t: now };
+  }
+
+  const shown = G.displayNumber(cands);
+  const key = "N" + shown.value;
+  if (fromCamera) {
+    const same = lastNF && lastNF.key === key && now - lastNF.t < IN_VIEW_MS;
+    lastNF = { key, t: now };
+    if (same) return true;
   }
   const onlySscc = cands.every((c) => c.type === "sscc");
   const report = () => {
     pendingNF = null;
-    if (fromCamera && Date.now() - lastFoundAt < 3000) return; // same label's other barcode
-    lastKey = key;
+    // the other barcode of a label that was just found: not a separate "not found"
+    if (fromCamera && (Date.now() - lastFoundAt < 3000 || (lastLabel && Date.now() - lastLabel.t < IN_VIEW_MS))) return;
     showNotFound(shown); beep(300, 0.18); vibe([40, 50, 40]); flash(true);
   };
   if (fromCamera && onlySscc) {
@@ -238,7 +307,7 @@ $("findForm").addEventListener("submit", (ev) => {
   if (d.length >= G.TAIL && d.length <= 16 && d.length === v.replace(/[\s.-]/g, "").length) {
     // just the end of a number (at least the last 7 digits)
     const hit = G.lookup([{ type: "tail", value: d }], index);
-    if (hit) showFound(hit);
+    if (hit) showFound(hit, null);
     else { showNotFound({ value: d, type: "tail" }); }
     $("findInput").value = "";
     return;
@@ -400,13 +469,16 @@ async function decodeImage(file) {
   finally { setTimeout(() => URL.revokeObjectURL(url), 5000); }
 }
 /** Draw the image at `longSide` px and return its grayscale pixels. */
-function toGray(src, longSide) {
+function toGray(src, longSide, rot) {
+  rot = rot || 0; // clockwise degrees: 0, 90, 180, 270
   const w0 = src.naturalWidth || src.width, h0 = src.naturalHeight || src.height;
   const sc = longSide / Math.max(w0, h0);
-  const W = Math.max(1, Math.round(w0 * sc)), H = Math.max(1, Math.round(h0 * sc));
+  const w = Math.max(1, Math.round(w0 * sc)), h = Math.max(1, Math.round(h0 * sc));
+  const W = rot % 180 ? h : w, H = rot % 180 ? w : h;
   const c = document.createElement("canvas"); c.width = W; c.height = H;
   const g = c.getContext("2d", { willReadFrequently: true });
-  g.imageSmoothingQuality = "high"; g.drawImage(src, 0, 0, W, H);
+  g.imageSmoothingQuality = "high";
+  g.translate(W / 2, H / 2); g.rotate((rot * Math.PI) / 180); g.drawImage(src, -w / 2, -h / 2, w, h);
   const a = g.getImageData(0, 0, W, H).data, gray = new Uint8Array(W * H);
   for (let i = 0, j = 0; j < gray.length; i += 4, j++) gray[j] = (a[i] * 77 + a[i + 1] * 150 + a[i + 2] * 29) >> 8;
   c.width = c.height = 0; // free memory
@@ -481,14 +553,121 @@ function validWindow(digits, hint) {
 }
 
 /** Read one page photo. Returns [{n, o, valid, crop}] — crop only for numbers needing a fix. */
+// Pages are often photographed sideways (a landscape list with the phone held upright).
+// Try the way that worked last time first; if that finds no numbers, find which way up
+// the text is with a quick low-resolution read of each rotation.
+const ROT_KEY = "loadlocator.rot";
+async function probeRotations(worker, img, rots, onProg) {
+  await worker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "", user_defined_dpi: "300" });
+  let best = { rot: null, good: -1 };
+  for (let i = 0; i < rots.length; i++) {
+    onProg(0.1 + 0.1 * (i / rots.length), "Finding which way up the page is…");
+    const g = toGray(img, 1400, rots[i]);
+    const data = (await worker.recognize(grayToCanvas(g.gray, g.W, g.H), {}, { text: true, blocks: true })).data;
+    let good = 0;
+    for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || [])
+      for (const w of l.words || []) if (w.confidence > 75 && /[A-Za-z0-9]{3,}/.test(w.text)) good++;
+    if (good > best.good) best = { rot: rots[i], good };
+    if (good >= 40) break;
+  }
+  return best.good >= 8 ? best.rot : null;
+}
+
+/**
+ * Read each row's Kolli (else Paller) count. The headings are found with a close-up read
+ * of the heading row; then each row's cell is read on its own, digits only (the counts
+ * are bold and underlined, which a whole-page read tends to drop).
+ * Returns [{ c, cs }] per row: cs = "kolli" | "paller" | "" (not found -> c = 1).
+ */
+async function readCounts(page, cands, lines, recog, prog) {
+  const none = cands.map(() => ({ c: 1, cs: "" }));
+  if (!cands.length) return none;
+  const hs = cands.map((c) => c.bbox.y1 - c.bbox.y0).sort((a, b) => a - b), h = hs[hs.length >> 1];
+  const mid = (b) => [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2];
+  const colSlope = G.slopeXY(cands.map((c) => [mid(c.bbox)[1], c.bbox.x0])); // dx/dy of columns
+  const words = []; for (const l of lines) for (const w of l.words || []) if (String(w.text).trim()) words.push(mid(w.bbox));
+  // Each row's first line (order number + counts) and its own slope across the page:
+  // the slope that lines up the most words with that line (photos are often a bit skewed).
+  const lineA = cands.map((c) => {
+    const w = G.orderWordAbove(c, lines);
+    let [x, y] = w ? mid(w.bbox) : mid(c.bbox);
+    if (!w) y -= 1.8 * h;
+    let best = { s: -colSlope, n: -1 };
+    for (let k = -120; k <= 120; k++) {
+      const s2 = k * 0.0005; let n = 0;
+      for (const [wx, wy] of words) if (wx > x + 4 * h && Math.abs(wy - (y + s2 * (wx - x))) < 0.35 * h) n++;
+      if (n > best.n || (n === best.n && Math.abs(s2 + colSlope) < Math.abs(best.s + colSlope))) best = { s: s2, n };
+    }
+    return { x, y, s: best.s };
+  });
+  const yAt = (i, x) => lineA[i].y + lineA[i].s * (x - lineA[i].x);
+  const readBox = async (box, psm, whitelist, textH, target, mode) => {
+    box = { x0: Math.max(0, box.x0), x1: Math.min(page.W, box.x1), y0: Math.max(0, box.y0), y1: Math.min(page.H, box.y1) };
+    if (box.x1 - box.x0 < 8 || box.y1 - box.y0 < 8) return { data: { text: "", blocks: [] }, words: [] }; // off the photo
+    const crop = cropScaled(page, { ...box, textH }, target);
+    const sc = crop.W / Math.max(1, Math.min(page.W, Math.ceil(box.x1)) - Math.max(0, Math.floor(box.x0)));
+    const canvas = mode === "gray" ? crop.canvas : grayToCanvas(otsu(crop.gray), crop.W, crop.H);
+    const data = await recog(canvas, psm, whitelist, 0, 0, "");
+    const ox = Math.max(0, Math.floor(box.x0)), oy = Math.max(0, Math.floor(box.y0));
+    const ws = linesFromBlocks(data).flatMap((l) => l.words).map((w) => ({
+      text: w.text, x: ox + ((w.bbox.x0 + w.bbox.x1) / 2) / sc, y: oy + ((w.bbox.y0 + w.bbox.y1) / 2) / sc,
+      x0: ox + w.bbox.x0 / sc, x1: ox + w.bbox.x1 / sc }));
+    return { data, words: ws };
+  };
+
+  // 1) find the "Kolli" and "Paller" headings in the heading row just above the first row
+  prog(0);
+  const cols = {};
+  const look = (ws) => { for (const w of ws) for (const name of ["kolli", "paller"]) if (!cols[name] && G.looksLike(w.text, name)) cols[name] = { x: w.x, y: w.y }; };
+  const x0 = Math.min(page.W - 1, cands[0].bbox.x1 + 2 * h), x1 = page.W;
+  const yh0 = Math.min(yAt(0, x0), yAt(0, x1)), yh1 = Math.max(yAt(0, x0), yAt(0, x1));
+  const band = { x0, x1, y0: yh0 - 5 * h, y1: yh1 - 0.5 * h };
+  let headWords = (await readBox(band, 11, "", 0.7 * h, 30, "otsu")).words; look(headWords);
+  if (!cols.kolli || !cols.paller) { const more = (await readBox(band, 4, "", 0.7 * h, 30, "gray")).words; headWords = headWords.concat(more); look(more); }
+  if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) {
+    // a heading squeezed between table lines can be missed in a wide read: re-read the gaps
+    // between the headings found on that row, close to the one we have
+    const ref = cols.kolli || cols.paller;
+    const row = headWords.filter((w) => Math.abs(w.y - ref.y) < 1.2 * h && Math.abs(w.x - ref.x) < 14 * h).sort((p, q) => p.x0 - q.x0);
+    const gaps = [];
+    for (let i = 0; i + 1 < row.length; i++) if (row[i + 1].x0 - row[i].x1 > 1.5 * h) gaps.push([row[i].x1 - 0.3 * h, row[i + 1].x0 + 0.3 * h]);
+    if (row.length) { gaps.push([row[0].x0 - 6 * h, row[0].x0 + 0.3 * h]); gaps.push([row[row.length - 1].x1 - 0.3 * h, row[row.length - 1].x1 + 6 * h]); }
+    for (const [gx0, gx1] of gaps.slice(0, 8)) {
+      if (cols.kolli && cols.paller) break;
+      look((await readBox({ x0: gx0, x1: gx1, y0: ref.y - 1.3 * h, y1: ref.y + 1.3 * h }, 11, "", 0.7 * h, 40, "gray")).words);
+    }
+  }
+  if (window.LL_DEBUG) console.log("[dbg] count columns " + JSON.stringify(cols) + " colSlope " + colSlope.toFixed(4) + " h " + h +
+    " rows " + JSON.stringify(lineA.map((a) => [Math.round(a.x), Math.round(a.y), a.s])));
+  if (!cols.kolli && !cols.paller) return none;
+  const spacing = Math.min(cols.kolli && cols.paller ? Math.abs(cols.kolli.x - cols.paller.x) : 5 * h, 6 * h);
+
+  // 2) each row's cell, digits only
+  const readCell = async (col, i) => {
+    const x = col.x + colSlope * (yAt(i, col.x) - col.y), y = yAt(i, x);
+    // counts are right-aligned under a centred heading: the cell reaches further right than left
+    const r = await readBox({ x0: x - 0.35 * spacing, x1: x + 0.62 * spacing, y0: y - 0.95 * h, y1: y + 0.95 * h }, 7, "0123456789", h, 34, "otsu");
+    const m = digitsOnly(r.data.text).match(/^\d{1,3}$/);
+    const v = m ? parseInt(m[0], 10) : 0;
+    return v >= 1 && v <= 999 ? v : 0;
+  };
+  const out = [];
+  for (let i = 0; i < cands.length; i++) {
+    prog(i / cands.length);
+    const k = cols.kolli ? await readCell(cols.kolli, i) : 0;
+    if (k) { out.push({ c: k, cs: "kolli" }); continue; }
+    const p = cols.paller ? await readCell(cols.paller, i) : 0;
+    out.push(p ? { c: p, cs: "paller" } : { c: 1, cs: "" });
+  }
+  return out;
+}
+
 async function readPage(file, onProg) {
   const worker = await getOcr();
   onProg(0.05, "Preparing photo…");
   const img = await decodeImage(file);
-  const page = toGray(img, 3500);
-  if (img.close) img.close();
-  const bin = adaptive(page.gray, page.W, page.H, Math.max(8, Math.round(Math.max(page.W, page.H) / 40)), 0.12);
-  let binCanvas = grayToCanvas(bin, page.W, page.H);
+  let pref = 0;
+  try { pref = [0, 90, 180, 270].includes(Number(localStorage.getItem(ROT_KEY))) ? Number(localStorage.getItem(ROT_KEY)) : 0; } catch (e) {}
 
   const recog = async (canvas, psm, whitelist, from, to, label) => {
     ocrProgress = (m) => { if (m.status === "recognizing text") onProg(from + (to - from) * (m.progress || 0), label); };
@@ -502,15 +681,29 @@ async function readPage(file, onProg) {
   const sameRow = (a, b) => Math.abs(cy(a) - cy(b)) < 0.7 * Math.max(a.bbox.y1 - a.bbox.y0, b.bbox.y1 - b.bbox.y0) &&
     a.bbox.x0 < b.bbox.x1 && a.bbox.x1 > b.bbox.x0;
 
-  // Pass 1: the whole page.
-  onProg(0.1, "Reading page…");
-  let lines = linesFromBlocks(await recog(binCanvas, 11, "", 0.1, 0.6, "Reading page…"));
-  let cands = G.candidatesFromLines(lines);
-  if (!cands.length) { // sparse mode found nothing number-like: try block mode once
-    lines = linesFromBlocks(await recog(binCanvas, 6, "", 0.6, 0.7, "Reading page again…"));
-    cands = G.candidatesFromLines(lines);
+  // Pass 1: the whole page, the right way up.
+  const firstPass = async (rot, from, to) => {
+    const page = toGray(img, 3500, rot);
+    const bin = adaptive(page.gray, page.W, page.H, Math.max(8, Math.round(Math.max(page.W, page.H) / 40)), 0.12);
+    let binCanvas = grayToCanvas(bin, page.W, page.H);
+    let lines = linesFromBlocks(await recog(binCanvas, 11, "", from, to, "Reading page…"));
+    let cands = G.candidatesFromLines(lines);
+    if (!cands.length) { // sparse mode found nothing number-like: try block mode once
+      lines = linesFromBlocks(await recog(binCanvas, 6, "", to, to + 0.05, "Reading page again…"));
+      cands = G.candidatesFromLines(lines);
+    }
+    binCanvas.width = binCanvas.height = 0; binCanvas = null;
+    return { rot, page, bin, lines, cands, score: cands.filter((c) => c.valid).length * 3 + cands.length };
+  };
+  let fp = await firstPass(pref, 0.1, 0.5);
+  if (fp.cands.length < 3 && fp.cands.filter((c) => c.valid).length < 2) { // found (almost) nothing: maybe sideways
+    const rot = await probeRotations(worker, img, [0, 90, 270, 180].filter((r) => r !== pref), onProg);
+    if (rot !== null) { const fp2 = await firstPass(rot, 0.2, 0.6); if (fp2.score > fp.score) fp = fp2; }
   }
-  binCanvas.width = binCanvas.height = 0; binCanvas = null;
+  if (img.close) img.close();
+  if (fp.cands.length) { try { localStorage.setItem(ROT_KEY, String(fp.rot)); } catch (e) {} }
+  const page = fp.page, bin = fp.bin;
+  let lines = fp.lines, cands = fp.cands;
 
   // Pass 1b: a second, digits-only look at just the number column. Its reads with a
   // correct check digit are taken directly; the others count as "votes" below.
@@ -558,12 +751,26 @@ async function readPage(file, onProg) {
 
   // Settle every unchecked read: a close-up digits-only re-read either yields a number
   // with a correct check digit, or two independent reads agree on the last 7 digits.
+  // How many labels to expect per number: the Kolli column, or Paller when Kolli is empty.
+  const counts = await readCounts(page, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"));
+  const countOf = new Map(cands.map((c, i) => [c, counts[i]]));
+  const kolli = counts.map((x) => (x.cs === "kolli" ? x.c : null)), paller = counts.map((x) => (x.cs === "paller" ? x.c : null));
+  if (window.LL_DEBUG) {
+    console.log("[ocr] rot", fp.rot, "kolli", JSON.stringify(kolli), "paller", JSON.stringify(paller));
+    const ws = []; for (const l of lines) for (const w of l.words) ws.push(w);
+    console.log("[dbg] headers " + JSON.stringify(ws.filter((w) => /ol+i|al+er|lev|base/i.test(w.text)).map((w) => [w.text, Math.round(w.bbox.x0), Math.round(w.bbox.y0), Math.round(w.bbox.x1), Math.round(w.bbox.y1)])));
+    console.log("[dbg] row1 " + JSON.stringify(cands.slice(0, 3).map((c) => [c.digits, Math.round(c.bbox.x0), Math.round(c.bbox.y0), Math.round(c.bbox.x1), Math.round(c.bbox.y1)])));
+    const c0 = cands[0];
+    console.log("[dbg] smallnums near row1 " + JSON.stringify(ws.filter((w) => /^\W*\d{1,3}\W*$/.test(w.text) && Math.abs((w.bbox.y0 + w.bbox.y1) / 2 - (c0.bbox.y0 + c0.bbox.y1) / 2) < 250).map((w) => [w.text, Math.round(w.bbox.x0), Math.round(w.bbox.y0), Math.round(w.bbox.x1), Math.round(w.bbox.y1)])));
+  }
+
   const out = [];
   const bad = cands.filter((c) => !c.valid || c.conflict);
   let done = 0;
   for (const c of cands) {
     const o = G.orderAbove(c, lines);
-    if (c.valid && !c.conflict) { out.push({ n: c.digits, o, valid: true }); continue; }
+    const cnt = countOf.get(c);
+    if (c.valid && !c.conflict) { out.push({ n: c.digits, o, valid: true, ...cnt }); continue; }
     const votes = [c.digits];
     if (c.conflict) votes.push(c.conflict);
     else for (const s2 of stripCands) if (!s2.valid && sameRow(s2, c)) votes.push(s2.digits);
@@ -589,7 +796,7 @@ async function readPage(file, onProg) {
       () => crop.canvas,
     ];
     for (let v = 0; v < variants.length && !fixed && !partial; v++) {
-      const from = 0.8 + 0.19 * (done / bad.length), to = 0.8 + 0.19 * ((done + 1) / bad.length);
+      const from = 0.8 + 0.19 * (done / bad.length), to = 0.8 + 0.19 * ((done + 1) / bad.length); // after kolli
       const read = digitsOnly((await recog(variants[v](), 7, "0123456789", from, to, "Checking numbers…")).text);
       fixed = validWindow(read, c.digits);
       if (fixed && c.conflict && fixed !== c.digits && fixed !== c.conflict) fixed = null; // a third reading: no
@@ -602,9 +809,9 @@ async function readPage(file, onProg) {
     }
     done++;
     if (window.LL_DEBUG) console.log("[ocr] row", c.digits, "votes", JSON.stringify(votes), "fixed", fixed, "partial", partial);
-    if (fixed) out.push({ n: fixed, o, valid: true });
-    else if (partial) out.push({ n: partial, o, valid: true, partial: true });
-    else out.push({ n: c.digits, o, valid: false, alt: c.conflict || null, crop: crop.canvas.toDataURL("image/jpeg", 0.85) });
+    if (fixed) out.push({ n: fixed, o, valid: true, ...cnt });
+    else if (partial) out.push({ n: partial, o, valid: true, partial: true, ...cnt });
+    else out.push({ n: c.digits, o, valid: false, alt: c.conflict || null, crop: crop.canvas.toDataURL("image/jpeg", 0.85), ...cnt });
   }
   // restore defaults for the next page
   await worker.setParameters({ tessedit_char_whitelist: "", tessedit_pageseg_mode: "11" });
@@ -644,9 +851,10 @@ async function processPage(p, file, gen) {
       const twin = r.valid && draft.items.find((x) => x.valid && G.sameShipment(x.n, r.n));
       if (twin) { // same number already found (e.g. same page photographed twice): keep the fuller read
         if (!G.isValidNumber(twin.n) && G.isValidNumber(r.n)) { twin.n = r.n; twin.o = twin.o || r.o; }
+        if (!twin.cs && r.cs) { twin.c = r.c; twin.cs = r.cs; }
         dup++; continue;
       }
-      draft.items.push({ id: uid(), n: r.n, o: r.o, valid: r.valid, alt: r.alt || null, crop: r.crop || null, page: p.num });
+      draft.items.push({ id: uid(), n: r.n, o: r.o, valid: r.valid, alt: r.alt || null, crop: r.crop || null, page: p.num, c: r.c || 1, cs: r.cs || "" });
       added++;
     }
     p.status = "done"; p.found = added; p.progress = 1;
@@ -717,9 +925,19 @@ function renderDraft() {
     if (it.valid && !G.isValidNumber(it.n)) sub.push("start unclear — last " + G.TAIL + " digits used");
     if (it.o) sub.push("Order " + it.o);
     if (sub.length) mid.append(el("div", "d-order", sub.join(" · ")));
+    // how many labels (kolli) to expect; tap to correct
+    const cnt = el("button", "cnt" + (it.cs ? "" : " unsure"), `${it.c || 1} ${unit(it, it.c || 1)}${it.cs ? "" : "?"}`);
+    cnt.title = it.cs ? "Read from the list — tap to change" : "Not read from the list — tap to set the number of kolli";
+    cnt.onclick = () => {
+      const v = prompt(`Number of kolli for ${showNum(it.n)}:`, String(it.c || 1));
+      if (v == null) return;
+      const k = parseInt(digitsOnly(v), 10);
+      if (!(k >= 1 && k <= 999)) { toast("Type a number from 1 to 999", "warn"); return; }
+      it.c = k; it.cs = it.cs === "paller" ? "paller" : "manual"; renderDraft();
+    };
     const del = el("button", "del", "×"); del.title = "Remove"; del.setAttribute("aria-label", "Remove " + it.n);
     del.onclick = () => { draft.items = draft.items.filter((x) => x !== it); renderDraft(); };
-    row.append(mid, del);
+    row.append(mid, cnt, del);
     li.appendChild(row);
     if (!it.valid) {
       const box = el("div", "fix-box");
@@ -774,7 +992,7 @@ $("addNumForm").addEventListener("submit", (ev) => {
   if (!n) { toast("Type at least the last " + G.TAIL + " digits of the number", "warn"); return; }
   if (draft.items.some((x) => x.valid && G.sameShipment(x.n, n))) { toast("Already in the list", "warn"); return; }
   $("addDone").hidden = true; $("addWork").hidden = false;
-  draft.items.push({ id: uid(), n, o: "", valid: true, crop: null, page: 0 });
+  draft.items.push({ id: uid(), n, o: "", valid: true, crop: null, page: 0, c: 1, cs: "" });
   $("addNumInput").value = "";
   renderDraft();
 });
@@ -797,7 +1015,7 @@ function saveDraft(locIn, valid) {
     });
   }
   db.lists = db.lists.filter((L) => L.items.length);
-  db.lists.push({ id: uid(), loc, t: Date.now(), pages: Math.max(1, draft.pages.length), items: valid.map((x) => ({ n: x.n, o: x.o || "" })) });
+  db.lists.push({ id: uid(), loc, t: Date.now(), pages: Math.max(1, draft.pages.length), items: valid.map((x) => ({ n: x.n, o: x.o || "", c: x.c || 1, cs: x.cs || "" })) });
   const ok = persist();
   rebuildIndex();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
@@ -855,9 +1073,9 @@ function renderSaved() {
     shown++;
     const li = el("li"), det = el("details"), sum = el("summary");
     if (q) det.open = true;
-    const nDone = L.items.filter((it) => it.s).length;
+    const uDone = L.items.reduce((a, it) => a + Math.min(G.got(it), G.need(it)), 0), uAll = L.items.reduce((a, it) => a + G.need(it), 0);
     sum.append(el("span", "l-loc", L.loc), el("span", "l-meta", `${L.items.length} number${L.items.length === 1 ? "" : "s"} · ${fmtTime(L.t)}`),
-      el("span", "l-prog" + (nDone === L.items.length ? " all" : ""), `${nDone}/${L.items.length} scanned`));
+      el("span", "l-prog" + (uDone >= uAll ? " all" : ""), `${uDone}/${uAll} scanned`));
     det.appendChild(sum);
     const body = el("div", "l-body"), nums = el("ul", "l-nums");
     for (const it of L.items) {
@@ -867,10 +1085,16 @@ function renderSaved() {
         const i = it.n.indexOf(qd);
         n.append(document.createTextNode(it.n.slice(0, i)), el("mark", "", qd), document.createTextNode(it.n.slice(i + qd.length)));
       } else n.textContent = showNum(it.n);
-      const tick = el("button", "tick" + (it.s ? " on" : ""), it.s ? "✓" : "");
-      tick.title = it.s ? "Scanned " + fmtTime(it.s) + " — tap to mark as NOT scanned" : "Not scanned — tap to mark as scanned";
+      const multi = G.need(it) > 1 || G.got(it) > 1;
+      const tick = el("button", "tick" + (G.complete(it) ? " on" : "") + (multi ? " wide" : ""),
+        multi ? `${G.got(it)}/${G.need(it)}` : G.complete(it) ? "✓" : "");
+      tick.title = multi ? countText(it) + " — tap to change" : G.complete(it) ? "Scanned " + fmtTime(it.s) + " — tap to undo" : "Not scanned — tap to mark as scanned";
       tick.setAttribute("aria-label", tick.title);
-      tick.onclick = () => { if (it.s) delete it.s; else it.s = Date.now(); persist(); rebuildIndex(); renderSaved(); };
+      tick.onclick = () => {
+        if (multi) { openItem(it, L.loc, renderSaved); return; }
+        if (G.complete(it)) G.undoScan(it); else G.addScan(it, "");
+        persist(); rebuildIndex(); renderSaved();
+      };
       r.prepend(tick);
       r.append(n, el("span", "", it.o ? "Order " + it.o : ""));
       nums.appendChild(r);
@@ -912,26 +1136,31 @@ $("clearAllBtn").onclick = () => {
 // Everything from the photographed pages whose label hasn't been scanned yet, by location.
 let todoShowAll = false;
 function todoGroups() {
-  const groups = new Map(); // loc -> { loc, rows: [{it, L}], left, total, lastT }
+  const groups = new Map(); // loc -> { loc, rows: [{it, L}], left (labels), total (labels), open (numbers), lastT }
   for (const L of db.lists) {
-    const g = groups.get(L.loc) || { loc: L.loc, rows: [], left: 0, total: 0, lastT: 0 };
-    for (const it of L.items) { g.total++; if (!it.s) g.left++; g.rows.push({ it, L }); }
+    const g = groups.get(L.loc) || { loc: L.loc, rows: [], left: 0, total: 0, open: 0, lastT: 0 };
+    for (const it of L.items) {
+      g.total += G.need(it); g.left += Math.max(0, G.need(it) - G.got(it));
+      if (!G.complete(it)) g.open++;
+      g.rows.push({ it, L });
+    }
     g.lastT = Math.max(g.lastT, L.t);
     groups.set(L.loc, g);
   }
-  // not-scanned first inside each location
-  for (const g of groups.values()) g.rows.sort((x, y) => (x.it.s ? 1 : 0) - (y.it.s ? 1 : 0));
+  // not finished first inside each location
+  for (const g of groups.values()) g.rows.sort((x, y) => (G.complete(x.it) ? 1 : 0) - (G.complete(y.it) ? 1 : 0));
   return [...groups.values()].sort((a, b) => (b.left > 0) - (a.left > 0) || b.lastT - a.lastT);
 }
 function renderTodo() {
   const box = $("todoGroups"); box.innerHTML = "";
   const groups = todoGroups();
   const total = groups.reduce((s, g) => s + g.total, 0), left = groups.reduce((s, g) => s + g.left, 0);
+  const open = groups.reduce((s, g) => s + g.open, 0);
   const sum = $("todoSummary"); sum.innerHTML = "";
   sum.className = "todo-summary" + (total && !left ? " complete" : "");
   if (!total) sum.append(el("div", "sum-big", "Nothing saved yet"), el("div", "", "Use “Add list” to photograph a loading list."));
-  else if (!left) sum.append(el("div", "sum-big", "✓ Everything scanned"), el("div", "", `All ${total} numbers have been scanned.`));
-  else sum.append(el("div", "sum-big", `${left} not scanned`), el("div", "", `${total - left} of ${total} scanned so far`));
+  else if (!left) sum.append(el("div", "sum-big", "✓ Everything scanned"), el("div", "", `All ${total} kolli have been scanned.`));
+  else sum.append(el("div", "sum-big", `${left} kolli not scanned`), el("div", "", `${total - left} of ${total} scanned · ${open} number${open === 1 ? "" : "s"} not complete`));
   $("todoShareBtn").hidden = !total;
   $("todoShareBtn").textContent = todoShowAll ? "Share all numbers" : "Share this list";
   $("todoShowAllRow").hidden = !total;
@@ -942,26 +1171,28 @@ function renderTodo() {
     head.append(el("span", "l-loc", g.loc),
       el("span", "l-meta", g.left ? `${g.left} left of ${g.total}` : `all ${g.total} scanned ✓`));
     card.appendChild(head);
-    const rows = todoShowAll ? g.rows : g.rows.filter((r) => !r.it.s);
+    const rows = todoShowAll ? g.rows : g.rows.filter((r) => !G.complete(r.it));
     if (rows.length) {
       const ul = el("ul", "todo-list");
       for (const { it } of rows) {
-        const li = el("li", it.s ? "scanned" : "");
-        // the location this number was assigned to, on every row
-        li.append(el("span", "loc-chip", g.loc));
-        const txt = el("div", "todo-num");
-        // the last 7 digits (the ones that are matched) in bold
+        const done = G.complete(it), n = G.need(it), k = G.got(it);
+        const li = el("li", done ? "scanned" : "");
+        li.append(el("span", "loc-chip", g.loc)); // the location this number was assigned to
+        const txt = el("button", "todo-num");      // tap: count / undo / change the number of kolli
+        txt.type = "button"; txt.title = "Tap for count options";
         const num = el("span", "mono tailnum"), shown = showNum(it.n);
         num.append(el("span", "head", shown.slice(0, -G.TAIL)), el("b", "", shown.slice(-G.TAIL)));
         txt.append(num);
         const sub = [];
+        if (n > 1 || k > 1) sub.push(`${k}/${n} ${unit(it, n)}`);
         if (it.o) sub.push("Order " + it.o);
-        if (it.s) sub.push("✓ scanned " + fmtTime(it.s));
+        if (done && it.s) sub.push("✓ " + fmtTime(it.s));
         if (sub.length) txt.append(el("span", "d-order", sub.join(" · ")));
-        const btn = el("button", "", it.s ? "Undo" : "Mark ✓");
-        btn.title = it.s ? "Mark as NOT scanned" : "Mark as scanned (e.g. the label can't be read)";
+        txt.onclick = () => openItem(it, g.loc, renderTodo);
+        const btn = el("button", "", done ? "Undo" : n > 1 ? "+1 ✓" : "Mark ✓");
+        btn.title = done ? "Take the last scan back" : "Count one label as scanned (e.g. it can't be read)";
         btn.onclick = () => {
-          if (it.s) { delete it.s; toast("Marked as not scanned"); } else { it.s = Date.now(); toast("Marked as scanned"); }
+          if (done) { G.undoScan(it); toast("Took one scan back"); } else { G.addScan(it, ""); toast(n > 1 ? `Counted: ${G.got(it)}/${n}` : "Marked as scanned"); }
           persist(); rebuildIndex(); renderTodo();
         };
         li.append(txt, btn); ul.appendChild(li);
@@ -975,14 +1206,44 @@ $("todoShowAll").addEventListener("change", (e) => { todoShowAll = e.target.chec
 $("todoShareBtn").onclick = async () => {
   const lines = [(todoShowAll ? "All numbers " : "Not scanned ") + fmtTime(Date.now())];
   for (const g of todoGroups()) {
-    const rows = todoShowAll ? g.rows : g.rows.filter((r) => !r.it.s);
+    const rows = todoShowAll ? g.rows : g.rows.filter((r) => !G.complete(r.it));
     if (!rows.length) continue;
-    lines.push("", `${g.loc} — ${g.left} of ${g.total} not scanned:`);
-    for (const { it } of rows) lines.push(`  ${g.loc}  ${showNum(it.n)}` + (it.o ? `  order ${it.o}` : "") + (it.s ? "  ✓" : ""));
+    lines.push("", `${g.loc} — ${g.left} of ${g.total} kolli not scanned:`);
+    for (const { it } of rows) lines.push(`  ${g.loc}  ${showNum(it.n)}  ${G.got(it)}/${G.need(it)}` + (it.o ? `  order ${it.o}` : "") + (G.complete(it) ? "  ✓" : ""));
   }
   const text = lines.join("\n");
   if (navigator.share) { try { await navigator.share({ title: "Load Locator", text }); return; } catch (e) { if (e && e.name === "AbortError") return; } }
   try { await navigator.clipboard.writeText(text); toast("List copied"); } catch (e) { toast("Could not share or copy", "err"); }
+};
+
+/* ============================ count options ============================ */
+let itemCtx = null;
+function openItem(it, loc, rerender) {
+  itemCtx = { it, loc, rerender };
+  renderItem();
+  $("itemDialog").showModal();
+}
+function renderItem() {
+  const { it, loc } = itemCtx, n = G.need(it), k = G.got(it);
+  $("itTitle").textContent = showNum(it.n);
+  $("itSub").textContent = `${loc}` + (it.o ? ` · Order ${it.o}` : "");
+  $("itCount").textContent = `${k} / ${n}`;
+  $("itUnit").textContent = `${unit(it, n)} scanned` + (k > n ? " — more than the list says" : "");
+  $("itMinus").disabled = k === 0; $("itReset").disabled = k === 0; $("itAll").disabled = k >= n;
+}
+function itemChanged() { persist(); rebuildIndex(); renderItem(); if (itemCtx.rerender) itemCtx.rerender(); }
+$("itPlus").onclick = () => { G.addScan(itemCtx.it, "") === "full" ? (itemCtx.it.sc.push({ t: Date.now(), id: "" })) : 0; itemChanged(); };
+$("itMinus").onclick = () => { G.undoScan(itemCtx.it); itemChanged(); };
+$("itAll").onclick = () => { const it = itemCtx.it; while (G.got(it) < G.need(it)) it.sc ? it.sc.push({ t: Date.now(), id: "" }) : G.addScan(it, ""); if (!it.s) it.s = Date.now(); itemChanged(); };
+$("itReset").onclick = () => { const it = itemCtx.it; if (!confirm("Set the count back to 0 scanned?")) return; it.sc = []; delete it.s; itemChanged(); };
+$("itSetCount").onclick = () => {
+  const it = itemCtx.it, v = prompt(`Number of kolli for ${showNum(it.n)}:`, String(G.need(it)));
+  if (v == null) return;
+  const k = parseInt(digitsOnly(v), 10);
+  if (!(k >= 1 && k <= 999)) { toast("Type a number from 1 to 999", "warn"); return; }
+  it.c = k; if (it.cs !== "paller") it.cs = "manual";
+  if (G.complete(it)) { if (!it.s) it.s = Date.now(); } else delete it.s;
+  itemChanged();
 };
 
 /* ================================ start ================================ */

@@ -13,7 +13,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css?v=1.2.0">
+<link rel="stylesheet" href="app.css?v=1.3.0">
 </head>
 <body>
 <header>
@@ -30,6 +30,7 @@
   <!-- ============================ SCAN ============================ -->
   <section id="tab-scan" class="tab">
     <div id="result" class="result idle" aria-live="polite">
+      <div class="r-count" id="rCount" hidden></div>
       <div class="r-label" id="rLabel">Ready</div>
       <div class="r-loc" id="rLoc">Scan a label</div>
       <div class="r-info" id="rInfo">Point the camera at the consignment barcode, “(401) 707…”.</div>
@@ -63,13 +64,13 @@
     <label class="toggle" id="todoShowAllRow" hidden><input type="checkbox" id="todoShowAll"> Show scanned numbers too</label>
     <div id="todoGroups"></div>
     <div class="row"><button id="todoShareBtn" hidden>Share this list</button></div>
-    <p class="hint small">A number counts as scanned when its label is scanned (or its digits are typed) on the Scan tab. Use “Mark ✓” for a label that can't be scanned, and “Undo” to take a mark back.</p>
+    <p class="hint small">Each label scanned on the Scan tab counts one kolli; a number is done when all its kolli are scanned. “+1 ✓ / Mark ✓” counts a label that can't be scanned. Tap a number for −1, reset or to change its number of kolli.</p>
   </section>
 
   <!-- ========================== ADD LIST ========================== -->
   <section id="tab-add" class="tab" hidden>
     <div id="addWork">
-      <p class="hint">Photograph the loading list. Keep the column of long numbers in the picture, flat and in focus — the <b>last 7 digits</b> of each number are what matter. Add more pages if the list has several.</p>
+      <p class="hint">Photograph the loading list. Take the <b>whole page</b>, flat and in focus, so the <b>Kolli</b> column is read too (a sideways photo is fine). Add more pages if the list has several.</p>
       <div class="row">
         <label class="btn primary big" for="photoInput">📷 Take photo of page</label>
         <label class="btn" for="galleryInput">🖼 From gallery</label>
@@ -137,9 +138,23 @@
   </form>
 </dialog>
 
+<!-- Count options for one number -->
+<dialog id="itemDialog">
+  <form method="dialog" class="loc-form">
+    <h2 id="itTitle" class="mono"></h2>
+    <p class="hint small" id="itSub"></p>
+    <div class="it-count" id="itCount"></div>
+    <div class="it-unit" id="itUnit"></div>
+    <div class="row"><button type="button" id="itMinus">−1</button><button type="button" class="primary" id="itPlus">+1 scanned</button></div>
+    <div class="row"><button type="button" id="itAll">All scanned</button><button type="button" id="itReset">Reset to 0</button></div>
+    <div class="row"><button type="button" id="itSetCount">Change number of kolli</button></div>
+    <button value="close" class="ghost">Close</button>
+  </form>
+</dialog>
+
 <div id="toast" role="status"></div>
 
-<script src="gs1.js?v=1.2.0"></script>
-<script src="app.js?v=1.2.0"></script>
+<script src="gs1.js?v=1.3.0"></script>
+<script src="app.js?v=1.3.0"></script>
 </body>
 </html>

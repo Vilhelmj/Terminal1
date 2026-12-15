@@ -150,4 +150,32 @@ t("stray digit glued to a number is trimmed when the rest is valid", () => {
   assert.deepStrictEqual([c[0].digits, c[0].valid], ["70703078000176998", true]);
 });
 
+t("colli counting: each label once, pallet ID prevents double counts", () => {
+  const it = { n: "70703078010285161", c: 2 };
+  assert.strictEqual(G.got(it), 0);
+  assert.strictEqual(G.addScan(it, "370703070000000011", 1), "added");
+  assert.strictEqual(G.complete(it), false);
+  assert.strictEqual(G.addScan(it, "370703070000000011", 2), "dup");     // same label again
+  assert.strictEqual(G.addScan(it, "370703070000000028", 3), "added");   // second kolli
+  assert.ok(G.complete(it) && it.s === 3);
+  assert.strictEqual(G.addScan(it, "", 4), "full");                      // can't tell it apart: don't count
+  assert.strictEqual(G.addScan(it, "370703070000000035", 5), "added");   // a 3rd different label: extra
+  assert.strictEqual(G.got(it), 3);
+  G.undoScan(it); G.undoScan(it);
+  assert.strictEqual(G.got(it), 1); assert.ok(!G.complete(it) && !it.s);
+});
+
+t("colli counting: old saved data (scanned before counts existed) still counts as done", () => {
+  const old = { n: "70703078010285161", s: 1000 };          // no c, no sc
+  assert.ok(G.complete(old)); assert.strictEqual(G.need(old), 1); assert.strictEqual(G.got(old), 1);
+  assert.strictEqual(G.addScan(old, ""), "full");
+  G.undoScan(old); assert.strictEqual(G.got(old), 0); assert.ok(!old.s);
+});
+
+t("headings are recognised even when slightly misread", () => {
+  for (const x of ["Kolli", "KOLLI", "|Kolli", "Koll", "Kolh", "Kolll"]) assert.ok(G.looksLike(x, "kolli"), x);
+  for (const x of ["Paller", "Paller|", "Pallor"]) assert.ok(G.looksLike(x, "paller"), x);
+  for (const x of ["Pallepl.", "Volum", "Kollisjon"]) { assert.ok(!G.looksLike(x, "paller")); assert.ok(!G.looksLike(x, "kolli")); }
+});
+
 console.log(`\n${n} tests passed`);
