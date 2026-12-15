@@ -374,8 +374,30 @@
     if (!complete(it)) delete it.s;
   }
 
+  /**
+   * Backup for when the headings can't be read: one row's first line read as a whole
+   * (words in order). On these lists the count columns come right after "Levering
+   * basested" ("NO-100"): the first whole number after it is Kolli, the next one
+   * (before any decimal such as ",5" or "1,0") is Paller. Returns {kolli, paller} or null.
+   */
+  function countsFromRow(words) {
+    const toks = words.map((w) => String(w.text || w).trim()).filter(Boolean);
+    // "NO-100", also when misread: "N0-100", "NO100", "NOOO", "NO-1OO"
+    const j = toks.findIndex((t) => /^N[O0Q][-\dOQIL]{2,4}$/.test(t.toUpperCase().replace(/[^A-Z0-9-]/g, "")) && /[\dOQ]{2}/.test(t.toUpperCase().slice(2)));
+    if (j < 0) return null;
+    const ints = [];
+    for (let k = j + 1; k < toks.length && k <= j + 5 && ints.length < 2; k++) {
+      const raw = toks[k];
+      if (/\d[,.]\d|^[,.]\d/.test(raw)) break;   // a decimal: past the count columns
+      const v = cleanCell(raw);
+      if (/^\d{1,3}$/.test(v)) ints.push(parseInt(v, 10));
+    }
+    if (!ints.length || !(ints[0] >= 1 && ints[0] <= 999)) return { kolli: null, paller: null, anchor: true };
+    return { kolli: ints[0], paller: ints[1] >= 1 && ints[1] <= 999 ? ints[1] : null, anchor: true };
+  }
+
   const api = { TAIL, checkDigit, isValidNumber, kindOf, keyOf, isUsable, sameShipment, parseScan, lookup, displayNumber,
-    digitToken, candidatesFromLines, orderAbove, orderWordAbove, looksLike, slopeXY, columnValues, cleanCell, need, got, complete, addScan, undoScan };
+    digitToken, candidatesFromLines, orderAbove, orderWordAbove, looksLike, slopeXY, columnValues, countsFromRow, cleanCell, need, got, complete, addScan, undoScan };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.GS1 = api;
 })(typeof self !== "undefined" ? self : this);

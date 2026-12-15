@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.3.0"; // keep in step with sw.js VERSION and the ?v= in index.html
+const APP_VERSION = "1.3.1"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -639,11 +639,12 @@ async function readCounts(page, cands, lines, recog, prog) {
   }
   if (window.LL_DEBUG) console.log("[dbg] count columns " + JSON.stringify(cols) + " colSlope " + colSlope.toFixed(4) + " h " + h +
     " rows " + JSON.stringify(lineA.map((a) => [Math.round(a.x), Math.round(a.y), a.s])));
-  if (!cols.kolli && !cols.paller) return none;
+  if (window.LL_NOHEAD) { delete cols.kolli; delete cols.paller; } // test hook: pretend the headings weren't read
   const spacing = Math.min(cols.kolli && cols.paller ? Math.abs(cols.kolli.x - cols.paller.x) : 5 * h, 6 * h);
 
   // 2) each row's cell, digits only
   const readCell = async (col, i) => {
+    if (!col) return 0;
     const x = col.x + colSlope * (yAt(i, col.x) - col.y), y = yAt(i, x);
     // counts are right-aligned under a centred heading: the cell reaches further right than left
     const r = await readBox({ x0: x - 0.35 * spacing, x1: x + 0.62 * spacing, y0: y - 0.95 * h, y1: y + 0.95 * h }, 7, "0123456789", h, 34, "otsu");
@@ -653,12 +654,42 @@ async function readCounts(page, cands, lines, recog, prog) {
   };
   const out = [];
   for (let i = 0; i < cands.length; i++) {
-    prog(i / cands.length);
+    prog(i / (2 * cands.length));
     const k = cols.kolli ? await readCell(cols.kolli, i) : 0;
     if (k) { out.push({ c: k, cs: "kolli" }); continue; }
     const p = cols.paller ? await readCell(cols.paller, i) : 0;
     out.push(p ? { c: p, cs: "paller" } : { c: 1, cs: "" });
   }
+
+  // 3) backup for rows still without a count (e.g. the headings couldn't be read): read
+  //    the row's first line as a whole, straightened, and take the numbers after "NO-100"
+  let pageCanvas = null, tried = 0, anchors = 0;
+  for (let i = 0; i < cands.length; i++) {
+    if (out[i].cs) continue;
+    if (tried >= 2 && !anchors) break;          // no count columns on this photo: stop early
+    prog(0.5 + i / (2 * cands.length));
+    if (!pageCanvas) pageCanvas = grayToCanvas(page.gray, page.W, page.H);
+    const xs = lineA[i].x + 3 * h, len = page.W - xs;
+    if (len < 10 * h) continue;
+    const sc = Math.min(2, 34 / h);
+    const c = document.createElement("canvas"); c.width = Math.round(len * sc); c.height = Math.round(2.2 * h * sc);
+    const g = c.getContext("2d", { willReadFrequently: true });
+    g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height);
+    g.setTransform(sc, 0, 0, sc, 0, 0); g.translate(0, 1.1 * h); g.rotate(-Math.atan(lineA[i].s));
+    g.translate(-xs, -yAt(i, xs)); g.imageSmoothingQuality = "high"; g.drawImage(pageCanvas, 0, 0);
+    const d = g.getImageData(0, 0, c.width, c.height).data, gray = new Uint8Array(c.width * c.height);
+    for (let q = 0, j = 0; j < gray.length; q += 4, j++) gray[j] = d[q];
+    const data = await recog(grayToCanvas(otsu(gray), c.width, c.height), 7, "", 0, 0, "");
+    tried++;
+    const r = G.countsFromRow(linesFromBlocks(data).flatMap((l) => l.words));
+    if (window.LL_DEBUG) console.log("[dbg] row line " + i + " " + JSON.stringify(data.text.trim()) + " -> " + JSON.stringify(r));
+    if (!r) continue;
+    anchors++;
+    if (r.kolli) out[i] = { c: r.kolli, cs: "kolli" };
+    else if (r.paller) out[i] = { c: r.paller, cs: "paller" };
+  }
+  if (pageCanvas) { pageCanvas.width = pageCanvas.height = 0; }
+  out.found = out.some((x) => x.cs) ? (cols.kolli || cols.paller ? "columns" : "rows") : "";
   return out;
 }
 
@@ -700,6 +731,7 @@ async function readPage(file, onProg) {
     const rot = await probeRotations(worker, img, [0, 90, 270, 180].filter((r) => r !== pref), onProg);
     if (rot !== null) { const fp2 = await firstPass(rot, 0.2, 0.6); if (fp2.score > fp.score) fp = fp2; }
   }
+  const imgW = img.width || img.naturalWidth, imgH = img.height || img.naturalHeight;
   if (img.close) img.close();
   if (fp.cands.length) { try { localStorage.setItem(ROT_KEY, String(fp.rot)); } catch (e) {} }
   const page = fp.page, bin = fp.bin;
@@ -753,6 +785,7 @@ async function readPage(file, onProg) {
   // with a correct check digit, or two independent reads agree on the last 7 digits.
   // How many labels to expect per number: the Kolli column, or Paller when Kolli is empty.
   const counts = await readCounts(page, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"));
+  const meta = { w: imgW, h: imgH, counts: counts.found || "" };
   const countOf = new Map(cands.map((c, i) => [c, counts[i]]));
   const kolli = counts.map((x) => (x.cs === "kolli" ? x.c : null)), paller = counts.map((x) => (x.cs === "paller" ? x.c : null));
   if (window.LL_DEBUG) {
@@ -765,6 +798,7 @@ async function readPage(file, onProg) {
   }
 
   const out = [];
+  out.meta = meta;
   const bad = cands.filter((c) => !c.valid || c.conflict);
   let done = 0;
   for (const c of cands) {
@@ -816,6 +850,7 @@ async function readPage(file, onProg) {
   // restore defaults for the next page
   await worker.setParameters({ tessedit_char_whitelist: "", tessedit_pageseg_mode: "11" });
   onProg(1, "");
+  out.meta = meta;
   return out;
 }
 
@@ -830,7 +865,7 @@ function addFiles(files) {
   $("addDone").hidden = true; $("addWork").hidden = false;
   for (const f of files) {
     if (!/^image\//.test(f.type || "image/")) continue;
-    const p = { id: uid(), url: URL.createObjectURL(f), status: "queued", progress: 0, msg: "Waiting…", found: 0, num: draft.pages.length + 1 };
+    const p = { id: uid(), url: URL.createObjectURL(f), file: f, status: "queued", progress: 0, msg: "Waiting…", found: 0, num: draft.pages.length + 1 };
     draft.pages.push(p);
     const gen = draft.gen;
     queue = queue.then(() => processPage(p, f, gen)).catch(() => {});
@@ -863,6 +898,12 @@ async function processPage(p, file, gen) {
       ? "No numbers found. Retake the photo closer, flat and sharp."
       : `${added} number${added === 1 ? "" : "s"} found` + (dup ? `, ${dup} already added` : "") + (nBad ? ` — ${nBad} need${nBad === 1 ? "s" : ""} checking` : "");
     p.bad = res.length === 0;
+    const m = res.meta || {};
+    p.size = m.w ? `${m.w}×${m.h}` : "";
+    if (res.length && !m.counts) {
+      p.warn = "Kolli column not found on this photo, so every count is set to 1 (tap a count to change it). " +
+        "Hold the phone upright and photograph the page sideways, so the whole page with the Kolli column fills the picture.";
+    } else p.warn = "";
     beep(660, 0.07); vibe(40);
   } catch (err) {
     if (gen !== draft.gen) return;
@@ -885,7 +926,19 @@ function renderPages() {
     const li = el("li"); li.dataset.page = p.id;
     const img = el("img"); img.src = p.url; img.alt = "Page " + p.num;
     const main = el("div", "p-main");
-    main.append(el("div", "p-title", "Page " + p.num), el("div", "p-status" + (p.bad ? " bad" : ""), p.msg));
+    main.append(el("div", "p-title", "Page " + p.num + (p.size ? "  ·  " + p.size + " px" : "")), el("div", "p-status" + (p.bad ? " bad" : ""), p.msg));
+    if (p.warn) main.append(el("div", "p-warn", p.warn));
+    if (p.file && (p.status === "done" || p.status === "error")) {
+      // send the exact photo the app read (to report a problem)
+      const sh = el("button", "linkish", "Share photo"); sh.type = "button";
+      sh.onclick = async () => {
+        try {
+          if (navigator.canShare && navigator.canShare({ files: [p.file] })) { await navigator.share({ files: [p.file], title: "Loading list photo" }); return; }
+        } catch (e) { if (e && e.name === "AbortError") return; }
+        const a = document.createElement("a"); a.href = p.url; a.download = p.file.name || "loading-list.jpg"; document.body.appendChild(a); a.click(); a.remove();
+      };
+      main.append(sh);
+    }
     if (p.status === "reading" || p.status === "queued") {
       const bar = el("div", "bar"), i = el("i"); i.style.width = Math.round(p.progress * 100) + "%"; bar.appendChild(i); main.appendChild(bar);
     }

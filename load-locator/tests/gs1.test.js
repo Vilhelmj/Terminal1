@@ -178,4 +178,14 @@ t("headings are recognised even when slightly misread", () => {
   for (const x of ["Pallepl.", "Volum", "Kollisjon"]) { assert.ok(!G.looksLike(x, "paller")); assert.ok(!G.looksLike(x, "kolli")); }
 });
 
+t("backup count reading from a whole row line", () => {
+  const row = (t) => t.split(" ");
+  assert.deepStrictEqual(G.countsFromRow(row("N 2 2174564 Berika - Røra TERMINAL TRONDHEIM Oda Norway TERMINAL 1, B6 NO-100 11 6 5,5 2.300,00 2.300,00 12,672 3.802")), { kolli: 11, paller: 6, anchor: true });
+  assert.deepStrictEqual(G.countsFromRow(row("N 1 2174560 Berika TERMINAL 1, B6 NO-100 1_ ,5 425,00 425,00 1,152 425")), { kolli: 1, paller: null, anchor: true });
+  assert.deepStrictEqual(G.countsFromRow(row("N 5 2176745 NORGESKJELL TERMINAL 1, B6 N0-900 NATT 65 2 1,5 541,00")), { kolli: 65, paller: 2, anchor: true });
+  assert.deepStrictEqual(G.countsFromRow(row("BOK TERMINAL TERMINALL,B6 / NOOO 1 1 1,0 100,00")), { kolli: 1, paller: 1, anchor: true });
+  assert.strictEqual(G.countsFromRow(row("NOR-LOG TRONDHEIM NO 7093 TILLER")), null);
+  assert.strictEqual(G.countsFromRow(row("N 1 2174418 Coolingpartner avd. Asker TERMINAL 1, B6 LANTMANNEN UNIBAKE")), null); // no count columns
+});
+
 console.log(`\n${n} tests passed`);

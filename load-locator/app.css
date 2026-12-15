@@ -227,3 +227,5 @@ dialog h2{margin:0 0 4px; font-size:19px}
 .it-count{font-size:56px; font-weight:800; text-align:center; margin:8px 0 0; font-variant-numeric:tabular-nums}
 .it-unit{text-align:center; color:var(--muted); margin-bottom:6px}
 .result.has-count .r-label{padding-right:100px}
+.pages .p-warn{font-size:12px; color:#f5c97a; margin-top:4px}
+.linkish{background:transparent; border:none; color:var(--accent2); padding:4px 0 0; font-size:13px; text-decoration:underline}
