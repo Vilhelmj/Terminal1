@@ -13,11 +13,11 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=1.2.0">
 </head>
 <body>
 <header>
-  <h1>Load Locator<small>loading list → location → scan</small></h1>
+  <h1>Load Locator<small>loading list → location → scan · <span id="appVersion"></span></small></h1>
   <nav class="tabs" role="tablist">
     <button role="tab" data-tab="scan" class="active" id="tabbtn-scan">Scan</button>
     <button role="tab" data-tab="todo" id="tabbtn-todo">Not scanned <span class="badge" id="todoCount">0</span></button>
@@ -60,9 +60,10 @@
   <!-- ========================= NOT SCANNED ========================= -->
   <section id="tab-todo" class="tab" hidden>
     <div id="todoSummary" class="todo-summary"></div>
+    <label class="toggle" id="todoShowAllRow" hidden><input type="checkbox" id="todoShowAll"> Show scanned numbers too</label>
     <div id="todoGroups"></div>
     <div class="row"><button id="todoShareBtn" hidden>Share this list</button></div>
-    <p class="hint small">A number counts as scanned when its label is scanned (or its digits are typed) on the Scan tab. Use “Mark ✓” for a label that can't be scanned; undo it in Saved.</p>
+    <p class="hint small">A number counts as scanned when its label is scanned (or its digits are typed) on the Scan tab. Use “Mark ✓” for a label that can't be scanned, and “Undo” to take a mark back.</p>
   </section>
 
   <!-- ========================== ADD LIST ========================== -->
@@ -138,7 +139,7 @@
 
 <div id="toast" role="status"></div>
 
-<script src="gs1.js"></script>
-<script src="app.js"></script>
+<script src="gs1.js?v=1.2.0"></script>
+<script src="app.js?v=1.2.0"></script>
 </body>
 </html>

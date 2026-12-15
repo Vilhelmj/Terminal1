@@ -63,5 +63,7 @@ phone, open it in Chrome and use *Add to Home screen*.
 | `vendor/zxing/` | [@zxing/browser](https://github.com/zxing-js/browser) 0.2.0 (MIT), camera barcode fallback when the phone has no built-in barcode detector |
 | `tests/gs1.test.js` | `node tests/gs1.test.js` |
 
-When you change any app file, bump `VERSION` in `sw.js` so phones pick up the new
-version.
+**Updating:** when you change the app, raise the version number in three places:
+`APP_VERSION` in `app.js`, `VERSION` in `sw.js`, and the `?v=` in `index.html`. Phones load
+the new version the next time the app is opened with internet. The version number is
+shown in the header, so you can check which one a phone is running.

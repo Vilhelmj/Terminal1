@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.1.0";
+const APP_VERSION = "1.2.0"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -910,57 +910,78 @@ $("clearAllBtn").onclick = () => {
 
 /* ============================= NOT SCANNED ============================= */
 // Everything from the photographed pages whose label hasn't been scanned yet, by location.
+let todoShowAll = false;
 function todoGroups() {
-  const groups = new Map(); // loc -> { loc, left: [{it, L}], total, lastT }
+  const groups = new Map(); // loc -> { loc, rows: [{it, L}], left, total, lastT }
   for (const L of db.lists) {
-    const g = groups.get(L.loc) || { loc: L.loc, left: [], total: 0, lastT: 0 };
-    for (const it of L.items) { g.total++; if (!it.s) g.left.push({ it, L }); }
+    const g = groups.get(L.loc) || { loc: L.loc, rows: [], left: 0, total: 0, lastT: 0 };
+    for (const it of L.items) { g.total++; if (!it.s) g.left++; g.rows.push({ it, L }); }
     g.lastT = Math.max(g.lastT, L.t);
     groups.set(L.loc, g);
   }
-  return [...groups.values()].sort((a, b) => (b.left.length > 0) - (a.left.length > 0) || b.lastT - a.lastT);
+  // not-scanned first inside each location
+  for (const g of groups.values()) g.rows.sort((x, y) => (x.it.s ? 1 : 0) - (y.it.s ? 1 : 0));
+  return [...groups.values()].sort((a, b) => (b.left > 0) - (a.left > 0) || b.lastT - a.lastT);
 }
 function renderTodo() {
   const box = $("todoGroups"); box.innerHTML = "";
   const groups = todoGroups();
-  const total = groups.reduce((s, g) => s + g.total, 0), left = groups.reduce((s, g) => s + g.left.length, 0);
+  const total = groups.reduce((s, g) => s + g.total, 0), left = groups.reduce((s, g) => s + g.left, 0);
   const sum = $("todoSummary"); sum.innerHTML = "";
   sum.className = "todo-summary" + (total && !left ? " complete" : "");
   if (!total) sum.append(el("div", "sum-big", "Nothing saved yet"), el("div", "", "Use “Add list” to photograph a loading list."));
   else if (!left) sum.append(el("div", "sum-big", "✓ Everything scanned"), el("div", "", `All ${total} numbers have been scanned.`));
   else sum.append(el("div", "sum-big", `${left} not scanned`), el("div", "", `${total - left} of ${total} scanned so far`));
-  $("todoShareBtn").hidden = !left;
+  $("todoShareBtn").hidden = !total;
+  $("todoShareBtn").textContent = todoShowAll ? "Share all numbers" : "Share this list";
+  $("todoShowAllRow").hidden = !total;
+  $("todoShowAll").checked = todoShowAll;
   for (const g of groups) {
-    const card = el("div", "todo-card" + (g.left.length ? "" : " complete"));
+    const card = el("div", "todo-card" + (g.left ? "" : " complete"));
     const head = el("div", "todo-head");
     head.append(el("span", "l-loc", g.loc),
-      el("span", "l-meta", g.left.length ? `${g.left.length} left of ${g.total}` : `all ${g.total} scanned ✓`));
+      el("span", "l-meta", g.left ? `${g.left} left of ${g.total}` : `all ${g.total} scanned ✓`));
     card.appendChild(head);
-    if (g.left.length) {
+    const rows = todoShowAll ? g.rows : g.rows.filter((r) => !r.it.s);
+    if (rows.length) {
       const ul = el("ul", "todo-list");
-      for (const { it } of g.left) {
-        const li = el("li");
+      for (const { it } of rows) {
+        const li = el("li", it.s ? "scanned" : "");
+        // the location this number was assigned to, on every row
+        li.append(el("span", "loc-chip", g.loc));
         const txt = el("div", "todo-num");
-        txt.append(el("span", "mono", showNum(it.n)));
-        if (it.o) txt.append(el("span", "d-order", "Order " + it.o));
-        const mark = el("button", "", "Mark ✓");
-        mark.title = "Mark as scanned (e.g. the label can't be read)";
-        mark.onclick = () => { it.s = Date.now(); persist(); rebuildIndex(); renderTodo(); toast("Marked as scanned — undo in Saved"); };
-        li.append(txt, mark); ul.appendChild(li);
+        // the last 7 digits (the ones that are matched) in bold
+        const num = el("span", "mono tailnum"), shown = showNum(it.n);
+        num.append(el("span", "head", shown.slice(0, -G.TAIL)), el("b", "", shown.slice(-G.TAIL)));
+        txt.append(num);
+        const sub = [];
+        if (it.o) sub.push("Order " + it.o);
+        if (it.s) sub.push("✓ scanned " + fmtTime(it.s));
+        if (sub.length) txt.append(el("span", "d-order", sub.join(" · ")));
+        const btn = el("button", "", it.s ? "Undo" : "Mark ✓");
+        btn.title = it.s ? "Mark as NOT scanned" : "Mark as scanned (e.g. the label can't be read)";
+        btn.onclick = () => {
+          if (it.s) { delete it.s; toast("Marked as not scanned"); } else { it.s = Date.now(); toast("Marked as scanned"); }
+          persist(); rebuildIndex(); renderTodo();
+        };
+        li.append(txt, btn); ul.appendChild(li);
       }
       card.appendChild(ul);
     }
     box.appendChild(card);
   }
 }
+$("todoShowAll").addEventListener("change", (e) => { todoShowAll = e.target.checked; renderTodo(); });
 $("todoShareBtn").onclick = async () => {
-  const lines = ["Not scanned " + fmtTime(Date.now())];
-  for (const g of todoGroups()) if (g.left.length) {
-    lines.push("", `${g.loc} (${g.left.length} of ${g.total}):`);
-    for (const { it } of g.left) lines.push("  " + showNum(it.n) + (it.o ? "  order " + it.o : ""));
+  const lines = [(todoShowAll ? "All numbers " : "Not scanned ") + fmtTime(Date.now())];
+  for (const g of todoGroups()) {
+    const rows = todoShowAll ? g.rows : g.rows.filter((r) => !r.it.s);
+    if (!rows.length) continue;
+    lines.push("", `${g.loc} — ${g.left} of ${g.total} not scanned:`);
+    for (const { it } of rows) lines.push(`  ${g.loc}  ${showNum(it.n)}` + (it.o ? `  order ${it.o}` : "") + (it.s ? "  ✓" : ""));
   }
   const text = lines.join("\n");
-  if (navigator.share) { try { await navigator.share({ title: "Not scanned", text }); return; } catch (e) { if (e && e.name === "AbortError") return; } }
+  if (navigator.share) { try { await navigator.share({ title: "Load Locator", text }); return; } catch (e) { if (e && e.name === "AbortError") return; } }
   try { await navigator.clipboard.writeText(text); toast("List copied"); } catch (e) { toast("Could not share or copy", "err"); }
 };
 
@@ -970,4 +991,5 @@ if (!window.isSecureContext) setStatus("Opened without https — the camera won'
 if ("serviceWorker" in navigator && window.isSecureContext) {
   window.addEventListener("load", () => { navigator.serviceWorker.register("sw.js").catch(() => {}); });
 }
+$("appVersion").textContent = "v" + APP_VERSION;
 window.LoadLocator = { version: APP_VERSION }; // for debugging from the console

@@ -3,7 +3,7 @@
  * vendor/ + icons/: pinned files, served from cache first.
  * Bump VERSION whenever any file in PRECACHE changes.
  */
-const VERSION = "loadlocator-v1.1.0";
+const VERSION = "loadlocator-v1.2.0";
 const PRECACHE = [
   "./", "index.html", "app.js", "app.css", "gs1.js", "manifest.webmanifest",
   "icons/icon-192.png", "icons/icon-512.png",
@@ -14,7 +14,9 @@ const PRECACHE = [
 ];
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(PRECACHE)).then(() => self.skipWaiting()));
+  // cache: "reload" skips the browser's 10-minute copy so the new version is cached, not an old one
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(PRECACHE.map((u) => new Request(u, { cache: "reload" }))))
+    .then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", (e) => {
   e.waitUntil(caches.keys()
@@ -29,7 +31,9 @@ function cacheFirst(req) {
   }));
 }
 function networkFirst(req) {
-  const net = fetch(req).then((res) => {
+  // "no-cache": always check with GitHub for a newer file (a quick "not modified" when unchanged),
+  // so an update shows the first time the app is opened with internet
+  const net = fetch(new Request(req, { cache: "no-cache" })).then((res) => {
     if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
     return res;
   });
