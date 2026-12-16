@@ -297,10 +297,16 @@
   /** Least-squares slope dx/dy through points [y, x] (0 when it can't be estimated). */
   function slopeXY(pts) {
     if (pts.length < 3) return 0;
-    const n = pts.length, my = pts.reduce((s, p) => s + p[0], 0) / n, mx = pts.reduce((s, p) => s + p[1], 0) / n;
-    let num = 0, den = 0;
-    for (const [y, x] of pts) { num += (y - my) * (x - mx); den += (y - my) * (y - my); }
-    const s = den ? num / den : 0;
+    // the median of the slopes between every two points (Theil–Sen): one number read with a
+    // stray character in front (its box starts too far left) doesn't tilt the whole column
+    const sl = [];
+    for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {
+      const dy = pts[j][0] - pts[i][0];
+      if (Math.abs(dy) > 1e-6) sl.push((pts[j][1] - pts[i][1]) / dy);
+    }
+    if (!sl.length) return 0;
+    sl.sort((a, b) => a - b);
+    const m = sl.length >> 1, s = sl.length % 2 ? sl[m] : (sl[m - 1] + sl[m]) / 2;
     return Math.abs(s) < 0.2 ? s : 0; // more than ~11° of tilt: don't trust it
   }
 

@@ -47,7 +47,9 @@ photographed sideways are turned the right way automatically.
   the last 7 digits.
 - **Add list tab:** *Take photo of page* (or *From gallery*). Hold the phone flat over
   the page, fill the screen with it, and keep it sharp. Reading takes a few seconds per
-  page. Add more pages, then *Choose location*.
+  page; the text reader starts when this tab opens, so it is ready when the photo comes
+  back. Each page card shows how long each step took (start, page, turn, recheck, kolli,
+  fix). Add more pages, then *Choose location*.
 - **Saved tab:** search, move a list to another location, delete a list, remove
   location buttons, or *Delete all saved lists* when the job is done.
 

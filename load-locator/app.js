@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.4.0"; // keep in step with sw.js VERSION and the ?v= in index.html
+const APP_VERSION = "1.4.1"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -145,7 +145,7 @@ function showTab(name) {
   if (name !== "scan" && scanning) stopCamera();
   if (name === "saved") renderSaved();
   if (name === "todo") renderTodo();
-  if (name === "add") renderDraft();
+  if (name === "add") { renderDraft(); warmOcr(); }
   window.scrollTo(0, 0);
 }
 document.querySelectorAll(".tabs button").forEach((b) => { b.onclick = () => showTab(b.dataset.tab); });
@@ -441,9 +441,16 @@ window.addEventListener("pagehide", () => { if (scanning) stopCamera(); });
 // Pass 1 finds the long numbers on a shadow-corrected copy of the page;
 // pass 2 re-reads any number whose check digit fails, digits-only, from a close crop.
 const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
-let ocrWorkerP = null, ocrWorker2P = null, ocrProgress = null;
+let ocrLibP = null, ocrWorkerP = null, ocrExtraP = null, ocrProgress = null, ocrPool = null;
+function ocrLib() {
+  if (!ocrLibP) {
+    ocrLibP = window.Tesseract ? Promise.resolve() : loadScript("vendor/tesseract/tesseract.min.js");
+    ocrLibP.catch(() => { ocrLibP = null; });
+  }
+  return ocrLibP;
+}
 async function makeOcrWorker() {
-  if (!window.Tesseract) await loadScript("vendor/tesseract/tesseract.min.js");
+  await ocrLib();
   let simd = false; try { simd = WebAssembly.validate(SIMD_PROBE); } catch (e) {}
   return window.Tesseract.createWorker("eng", 1, {
         workerPath: abs("vendor/tesseract/worker.min.js"),
@@ -461,16 +468,40 @@ function getOcr() {
   }
   return ocrWorkerP;
 }
-/** A second reader, so two parts of a page can be read at the same time (null if the
- *  phone has few cores or little memory, or it fails to start). */
-function getOcr2() {
-  if (!ocrWorker2P) {
-    const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4;
-    if (window.LL_ONE_READER || cores < 4 || mem < 3) ocrWorker2P = Promise.resolve(null);
-    else ocrWorker2P = getOcr().then(() => makeOcrWorker()).catch(() => null);
-  }
-  return ocrWorker2P;
+/** How many readers work side by side: one on phones with few cores or little memory. */
+function readerCount() {
+  if (window.LL_READERS) return window.LL_READERS; // test hook
+  const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4;
+  return window.LL_ONE_READER || cores < 4 || mem < 3 ? 1 : 2;
 }
+/** The readers, shared by every read: a job runs on whichever reader is free. They all start
+ *  at once, and reading begins as soon as the first is ready (the others join when ready). */
+function getPool() {
+  if (ocrPool) return ocrPool;
+  const free = [], waiting = [];
+  const give = (w) => { const next = waiting.shift(); if (next) next(w); else free.push(w); };
+  const pool = {
+    size: readerCount(),
+    run: async (fn) => {
+      const w = free.length ? free.shift() : await new Promise((res) => waiting.push(res));
+      try { return await fn(w); } finally { give(w); }
+    },
+  };
+  pool.ready = getOcr().then((w) => { give(w); return w; });
+  if (!ocrExtraP) ocrExtraP = Array.from({ length: pool.size - 1 }, () => makeOcrWorker().catch(() => null));
+  for (const p of ocrExtraP) p.then((w) => { if (w && ocrPool === pool) give(w); });
+  pool.ready.catch(() => { // e.g. offline before the reader was ever downloaded: start over next time
+    if (ocrPool !== pool) return;
+    ocrPool = null;
+    for (const p of ocrExtraP || []) p.then((w) => { if (w) w.terminate(); });
+    ocrExtraP = null;
+  });
+  ocrPool = pool;
+  return pool;
+}
+/** Start the readers early (on the Add list tab, while the camera is open), so they are
+ *  ready by the time the photo comes back. */
+function warmOcr() { try { getPool(); } catch (e) {} }
 
 async function decodeImage(file) {
   if (window.createImageBitmap) {
@@ -569,7 +600,7 @@ function validWindow(digits, hint) {
 // Try the way that worked last time first; if that finds no numbers, find which way up
 // the text is with a quick low-resolution read of each rotation.
 const ROT_KEY = "loadlocator.rot";
-async function probeRotations(workers, img, rots, onProg) {
+async function probeRotations(pool, img, rots, onProg) {
   const opts = { tessedit_pageseg_mode: "11", tessedit_char_whitelist: "", user_defined_dpi: "300" };
   const probe = async (w, rot) => {
     const g = toGray(img, 1400, rot);
@@ -583,9 +614,10 @@ async function probeRotations(workers, img, rots, onProg) {
     return { rot, good };
   };
   let best = { rot: null, good: -1 };
-  for (let i = 0; i < rots.length; i += workers.length) {
+  const step = Math.max(1, pool.size);
+  for (let i = 0; i < rots.length; i += step) {
     onProg(0.1 + 0.1 * (i / rots.length), "Finding which way up the page is…");
-    const res = await Promise.all(workers.map((w, k) => (rots[i + k] != null ? probe(w, rots[i + k]) : null)));
+    const res = await Promise.all(rots.slice(i, i + step).map((rot) => pool.run((w) => probe(w, rot))));
     for (const r of res) if (r && r.good > best.good) best = r;
     if (best.good >= 25) break;
   }
@@ -614,7 +646,7 @@ function inkRange(bin, W, H) {
   return b - a > W * 0.25 ? [a, b] : [0, W];
 }
 
-async function readCounts(page, cands, lines, recog, prog, worker2) {
+async function readCounts(page, cands, lines, recog, prog, pool) {
   const none = cands.map(() => ({ c: 1, cs: "" }));
   if (!cands.length) return none;
   const hs = cands.map((c) => c.bbox.y1 - c.bbox.y0).sort((a, b) => a - b), h = hs[hs.length >> 1];
@@ -659,11 +691,11 @@ async function readCounts(page, cands, lines, recog, prog, worker2) {
   const yh0 = Math.min(yAt(0, x0), yAt(0, x1)), yh1 = Math.max(yAt(0, x0), yAt(0, x1));
   const band = { x0, x1, y0: yh0 - 5 * h, y1: yh1 - 0.5 * h };
   const readBand = async (psm, target, mode) => {
-    if (!worker2) return (await readBox(band, psm, "", 0.7 * h, target, mode)).words;
-    const midX = (band.x0 + band.x1) / 2, ov = 6 * h;
-    const [a, b] = await Promise.all([readBox({ ...band, x1: midX + ov }, psm, "", 0.7 * h, target, mode),
-      readBox({ ...band, x0: midX - ov }, psm, "", 0.7 * h, target, mode, worker2)]);
-    return a.words.concat(b.words);
+    // with several readers, read it in overlapping pieces side by side
+    const n = Math.max(1, Math.min(pool.size, 3)), step = (band.x1 - band.x0) / n, ov = 6 * h;
+    const parts = await Promise.all(Array.from({ length: n }, (_, k) => readBox({ ...band,
+      x0: k ? band.x0 + k * step - ov : band.x0, x1: k < n - 1 ? band.x0 + (k + 1) * step + ov : band.x1 }, psm, "", 0.7 * h, target, mode)));
+    return parts.flatMap((r) => r.words);
   };
   let headWords = await readBand(11, 24, "otsu"); look(headWords);
   const gapReads = async () => {
@@ -723,11 +755,9 @@ async function readCounts(page, cands, lines, recog, prog, worker2) {
     return best.v;
   };
   const out = cands.map(() => ({ c: 1, cs: "" }));
-  const pairs = async (rows, fn) => {
-    for (let k = 0; k < rows.length; k += worker2 ? 2 : 1) {
-      await Promise.all([fn(rows[k]), worker2 && k + 1 < rows.length ? fn(rows[k + 1], worker2) : null]);
-    }
-  };
+  // every row on the next free reader (a row's cell is aimed when its read starts, so it
+  // uses the correction learned from the rows read before it)
+  const pairs = (rows, fn) => Promise.all(rows.map((i) => pool.run((rd) => fn(i, rd))));
   const missing = () => cands.map((c, i) => i).filter((i) => !out[i].cs);
   if (cols.kolli) {
     prog(0);
@@ -774,26 +804,30 @@ async function readCounts(page, cands, lines, recog, prog, worker2) {
 }
 
 async function readPage(file, onProg) {
-  const worker = await getOcr();
-  const worker2P = getOcr2(); // starts in the background on the first page
+  // timing per step, shown on the page card
+  const T = { t0: performance.now(), last: performance.now(), reads: [], laps: [] };
+  const lap = (name) => { const t = performance.now(); T.laps.push([name, t - T.last]); T.last = t; };
+  const pool = getPool();
+  await pool.ready;
+  lap("start");
   onProg(0.05, "Preparing photo…");
   const img = await decodeImage(file);
   let pref = 90; // the app asks for sideways photos; the way that worked last time is remembered
   try { const r = localStorage.getItem(ROT_KEY); if (r !== null && [0, 90, 180, 270].includes(Number(r))) pref = Number(r); } catch (e) {}
 
-  const T = { t0: performance.now(), reads: [] }; // timing (shown with LL_DEBUG)
   const recog = async (canvas, psm, whitelist, from, to, label, w) => {
+    if (!w) return pool.run((x) => recog(canvas, psm, whitelist, from, to, label, x));
     if (label) ocrProgress = (m) => { if (m.status === "recognizing text") onProg(from + (to - from) * (m.progress || 0), label); };
     const opts = { tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: whitelist, preserve_interword_spaces: "1", user_defined_dpi: "300" };
     const t = performance.now();
-    try { return (await (w || worker).recognize(canvas, opts, { text: true, blocks: true })).data; }
+    try { return (await w.recognize(canvas, opts, { text: true, blocks: true })).data; }
     finally { if (label) ocrProgress = null; T.reads.push([T.step || "?", psm, canvas.width + "x" + canvas.height, Math.round(performance.now() - t)]); }
   };
-  /** Read the columns x0..x1 of a thresholded page. With two readers, the area is cut in two
-   *  at a blank line between text lines and both halves are read at the same time. */
+  /** Read the columns x0..x1 of a thresholded page. With several readers, the area is cut
+   *  into that many pieces at blank lines between text lines, read at the same time. */
   const readArea = async (page, arr, x0, x1, psm, whitelist, from, to, label) => {
-    const w2 = await worker2P, w = x1 - x0;
-    const part = async (ya, yb, reader, lab) => {
+    const w = x1 - x0;
+    const part = (ya, yb, lab) => pool.run(async (reader) => {
       const sub = new Uint8Array(w * (yb - ya));
       for (let y = ya; y < yb; y++) sub.set(arr.subarray(y * page.W + x0, y * page.W + x1), (y - ya) * w);
       let c = grayToCanvas(sub, w, yb - ya);
@@ -801,18 +835,24 @@ async function readPage(file, onProg) {
       c.width = c.height = 0; c = null;
       return linesFromBlocks(data).map((l) => ({ words: l.words.map((wd) => ({ text: wd.text,
         bbox: { x0: wd.bbox.x0 + x0, x1: wd.bbox.x1 + x0, y0: wd.bbox.y0 + ya, y1: wd.bbox.y1 + ya } })) }));
-    };
-    if (!w2 || page.H < 400) return part(0, page.H, worker, label);
-    // the emptiest pixel row near the middle, so no text line is cut
-    let cut = page.H >> 1, least = Infinity;
-    for (let y = Math.round(page.H * 0.4); y < Math.round(page.H * 0.6); y++) {
-      let n = 0; const o = y * page.W; for (let x = x0; x < x1; x++) if (!arr[o + x]) n++;
-      if (n < least) { least = n; cut = y; }
+    });
+    const n = Math.min(pool.size, Math.floor(page.H / 400));
+    if (n < 2) return part(0, page.H, label);
+    // cut at the emptiest pixel row near each 1/n mark, so no text line is cut
+    const b = [0];
+    for (let k = 1; k < n; k++) {
+      let cut = Math.round((page.H * k) / n), least = Infinity;
+      for (let y = Math.round(page.H * (k - 0.2) / n); y < Math.round(page.H * (k + 0.2) / n); y++) {
+        let m = 0; const o = y * page.W; for (let x = x0; x < x1; x++) if (!arr[o + x]) m++;
+        if (m < least) { least = m; cut = y; }
+      }
+      b.push(cut);
     }
+    b.push(page.H);
     const ov = 40;
-    const [top, bottom] = await Promise.all([part(0, Math.min(page.H, cut + ov), worker, label), part(Math.max(0, cut - ov), page.H, w2, "")]);
+    const res = await Promise.all(b.slice(0, -1).map((ya, k) => part(Math.max(0, ya - ov), Math.min(page.H, b[k + 1] + ov), k ? "" : label)));
     const keep = (lines, test) => lines.map((l) => ({ words: l.words.filter((wd) => test((wd.bbox.y0 + wd.bbox.y1) / 2)) })).filter((l) => l.words.length);
-    return keep(top, (y) => y < cut).concat(keep(bottom, (y) => y >= cut));
+    return res.flatMap((lines, k) => keep(lines, (y) => y >= b[k] && y < b[k + 1]));
   };
   const mark = (name) => { T.step = name; };
 
@@ -855,12 +895,13 @@ async function readPage(file, onProg) {
   const weak = (f) => f.cands.length < 3 && f.cands.filter((c) => c.valid).length < 2;
   mark("pass1");
   let fp = await firstPass(pref, 0.1, 0.5);
+  lap("page");
   if (weak(fp)) {
     // found (almost) nothing: probably held the other way — find which way up the text is
-    const w2 = await worker2P;
-    const rot = await probeRotations(w2 ? [worker, w2] : [worker], img, [0, 90, 270, 180].filter((r) => r !== pref), onProg);
+    const rot = await probeRotations(pool, img, [0, 90, 270, 180].filter((r) => r !== pref), onProg);
     if (rot !== null) { const fp2 = await firstPass(rot, 0.2, 0.5); if (fp2.score > fp.score) fp = fp2; }
     if (weak(fp)) { const fp3 = await firstPass(fp.rot, 0.2, 0.55, true); if (fp3.score > fp.score) fp = fp3; }
+    lap("turn");
   }
   for (const r of Object.keys(pages)) if (Number(r) !== fp.rot) delete pages[r]; // free memory
   const imgW = img.width || img.naturalWidth, imgH = img.height || img.naturalHeight;
@@ -898,6 +939,7 @@ async function readPage(file, onProg) {
     }
     lines = lines.concat(stripLines); // also helps find order numbers
   }
+  lap("recheck");
 
   // Numbers sit in one column: drop unchecked reads far from it (phone numbers etc.).
   if (cands.length >= 3) {
@@ -927,7 +969,8 @@ async function readPage(file, onProg) {
   // with a correct check digit, or two independent reads agree on the last 7 digits.
   // How many labels to expect per number: the Kolli column, or Paller when Kolli is empty.
   mark("counts");
-  const counts = await readCounts(page, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"), await worker2P);
+  const counts = await readCounts(page, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"), pool);
+  lap("kolli");
   mark("fix");
   const meta = { w: imgW, h: imgH, counts: counts.found || "" };
   const countOf = new Map(cands.map((c, i) => [c, counts[i]]));
@@ -943,7 +986,6 @@ async function readPage(file, onProg) {
 
   const bad = cands.filter((c) => !c.valid || c.conflict);
   let done = 0;
-  const w2 = await worker2P;
   const settle = async (c, reader) => {
     const o = G.orderAbove(c, lines);
     const cnt = countOf.get(c);
@@ -973,8 +1015,8 @@ async function readPage(file, onProg) {
       () => crop.canvas,
     ];
     for (let v = 0; v < variants.length && !fixed && !partial; v++) {
-      const from = 0.8 + 0.19 * (done / bad.length), to = 0.8 + 0.19 * ((done + 1) / bad.length); // after kolli
-      const read = digitsOnly((await recog(variants[v](), 7, "0123456789", from, to, reader ? "" : "Checking numbers…", reader)).text);
+      onProg(0.8 + 0.19 * (done / bad.length), "Checking numbers…"); // after kolli
+      const read = digitsOnly((await recog(variants[v](), 7, "0123456789", 0, 0, "", reader)).text);
       fixed = validWindow(read, c.digits);
       if (fixed && c.conflict && fixed !== c.digits && fixed !== c.conflict) fixed = null; // a third reading: no
       if (c.conflict && !fixed && read.length >= G.TAIL) {
@@ -990,19 +1032,17 @@ async function readPage(file, onProg) {
     if (partial) return { n: partial, o, valid: true, partial: true, ...cnt };
     return { n: c.digits, o, valid: false, alt: c.conflict || null, crop: crop.canvas.toDataURL("image/jpeg", 0.85), ...cnt };
   };
-  // misread numbers are re-read two at a time when there are two readers
+  // misread numbers are re-read side by side, one per free reader
   const results = new Array(cands.length);
   const todo = cands.map((c, i) => i).filter((i) => !cands[i].valid || cands[i].conflict);
-  cands.forEach((c, i) => { if (c.valid && !c.conflict) results[i] = null; });
-  for (let k = 0; k < todo.length; k += w2 ? 2 : 1) {
-    await Promise.all([settle(cands[todo[k]]).then((r) => { results[todo[k]] = r; }),
-      w2 && k + 1 < todo.length ? settle(cands[todo[k + 1]], w2).then((r) => { results[todo[k + 1]] = r; }) : null]);
-  }
+  await Promise.all(todo.map((i) => pool.run((rd) => settle(cands[i], rd)).then((r) => { results[i] = r; })));
   const out = [];
   for (let i = 0; i < cands.length; i++) out.push(results[i] || (await settle(cands[i])));
+  lap("fix");
+  meta.times = T.laps.filter(([n, ms]) => n === "start" || ms >= 50).map(([n, ms]) => n + " " + (ms / 1000).toFixed(1)).join(" · ") + " s";
   if (window.LL_DEBUG) {
     const by = {}; for (const [st, , , ms] of T.reads) by[st] = (by[st] || 0) + ms;
-    console.log("[time] total " + Math.round(performance.now() - T.t0) + " ms; OCR by step " + JSON.stringify(by) + "; reads " + JSON.stringify(T.reads));
+    console.log("[time] total " + Math.round(performance.now() - T.t0) + " ms; steps " + meta.times + "; OCR by step " + JSON.stringify(by) + "; reads " + JSON.stringify(T.reads));
   }
 
   onProg(1, "");
@@ -1057,6 +1097,7 @@ async function processPage(p, file, gen) {
     p.bad = res.length === 0;
     const m = res.meta || {};
     p.size = m.w ? `${m.w}×${m.h}` : "";
+    p.times = m.times || "";
     p.secs = ((Date.now() - t0) / 1000).toFixed(1);
     if (res.length && !m.counts) {
       p.warn = "Kolli column not found on this photo, so every count is set to 1 (tap a count to change it). " +
@@ -1086,6 +1127,7 @@ function renderPages() {
     const main = el("div", "p-main");
     main.append(el("div", "p-title", "Page " + p.num + (p.secs ? `  ·  read in ${p.secs} s` : "")), el("div", "p-status" + (p.bad ? " bad" : ""), p.msg));
     if (p.size) main.append(el("div", "p-size", `photo ${p.size} px`));
+    if (p.times) main.append(el("div", "p-size", p.times));
     if (p.warn) main.append(el("div", "p-warn", p.warn));
     if (p.file && (p.status === "done" || p.status === "error")) {
       // send the exact photo the app read (to report a problem)
@@ -1191,6 +1233,7 @@ function discardDraft(silent) {
   renderDraft();
 }
 
+for (const id of ["photoInput", "galleryInput"]) $(id).addEventListener("click", warmOcr);
 $("photoInput").addEventListener("change", (e) => { unlockAudio(); addFiles([...e.target.files]); e.target.value = ""; });
 $("galleryInput").addEventListener("change", (e) => { unlockAudio(); addFiles([...e.target.files]); e.target.value = ""; });
 $("discardDraftBtn").onclick = () => discardDraft(false);
