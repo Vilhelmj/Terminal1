@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.3.1"; // keep in step with sw.js VERSION and the ?v= in index.html
+const APP_VERSION = "1.4.0"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -441,23 +441,35 @@ window.addEventListener("pagehide", () => { if (scanning) stopCamera(); });
 // Pass 1 finds the long numbers on a shadow-corrected copy of the page;
 // pass 2 re-reads any number whose check digit fails, digits-only, from a close crop.
 const SIMD_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]);
-let ocrWorkerP = null, ocrProgress = null;
-function getOcr() {
-  if (!ocrWorkerP) {
-    ocrWorkerP = (async () => {
-      if (!window.Tesseract) await loadScript("vendor/tesseract/tesseract.min.js");
-      let simd = false; try { simd = WebAssembly.validate(SIMD_PROBE); } catch (e) {}
-      return window.Tesseract.createWorker("eng", 1, {
+let ocrWorkerP = null, ocrWorker2P = null, ocrProgress = null;
+async function makeOcrWorker() {
+  if (!window.Tesseract) await loadScript("vendor/tesseract/tesseract.min.js");
+  let simd = false; try { simd = WebAssembly.validate(SIMD_PROBE); } catch (e) {}
+  return window.Tesseract.createWorker("eng", 1, {
         workerPath: abs("vendor/tesseract/worker.min.js"),
         corePath: abs(simd ? "vendor/tesseract/core/tesseract-core-simd-lstm.wasm.js" : "vendor/tesseract/core/tesseract-core-lstm.wasm.js"),
-        langPath: abs("vendor/tesseract/lang"),
+        langPath: abs(window.LL_LANG || "vendor/tesseract/lang"),
+        cachePath: window.LL_LANG ? "test-" + window.LL_LANG.replace(/\W/g, "") : undefined,
         workerBlobURL: false,
         logger: (m) => { if (ocrProgress) ocrProgress(m); },
       });
-    })();
+}
+function getOcr() {
+  if (!ocrWorkerP) {
+    ocrWorkerP = makeOcrWorker();
     ocrWorkerP.catch(() => { ocrWorkerP = null; });
   }
   return ocrWorkerP;
+}
+/** A second reader, so two parts of a page can be read at the same time (null if the
+ *  phone has few cores or little memory, or it fails to start). */
+function getOcr2() {
+  if (!ocrWorker2P) {
+    const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4;
+    if (window.LL_ONE_READER || cores < 4 || mem < 3) ocrWorker2P = Promise.resolve(null);
+    else ocrWorker2P = getOcr().then(() => makeOcrWorker()).catch(() => null);
+  }
+  return ocrWorker2P;
 }
 
 async function decodeImage(file) {
@@ -557,20 +569,27 @@ function validWindow(digits, hint) {
 // Try the way that worked last time first; if that finds no numbers, find which way up
 // the text is with a quick low-resolution read of each rotation.
 const ROT_KEY = "loadlocator.rot";
-async function probeRotations(worker, img, rots, onProg) {
-  await worker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "", user_defined_dpi: "300" });
-  let best = { rot: null, good: -1 };
-  for (let i = 0; i < rots.length; i++) {
-    onProg(0.1 + 0.1 * (i / rots.length), "Finding which way up the page is…");
-    const g = toGray(img, 1400, rots[i]);
-    const data = (await worker.recognize(grayToCanvas(g.gray, g.W, g.H), {}, { text: true, blocks: true })).data;
+async function probeRotations(workers, img, rots, onProg) {
+  const opts = { tessedit_pageseg_mode: "11", tessedit_char_whitelist: "", user_defined_dpi: "300" };
+  const probe = async (w, rot) => {
+    const g = toGray(img, 1400, rot);
+    const cx0 = Math.round(g.W * 0.2), cy0 = Math.round(g.H * 0.2), cw = Math.round(g.W * 0.6), ch = Math.round(g.H * 0.6);
+    const sub = new Uint8Array(cw * ch);
+    for (let y = 0; y < ch; y++) sub.set(g.gray.subarray((cy0 + y) * g.W + cx0, (cy0 + y) * g.W + cx0 + cw), y * cw);
+    const data = (await w.recognize(grayToCanvas(sub, cw, ch), opts, { text: true, blocks: true })).data;
     let good = 0;
     for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || [])
-      for (const w of l.words || []) if (w.confidence > 75 && /[A-Za-z0-9]{3,}/.test(w.text)) good++;
-    if (good > best.good) best = { rot: rots[i], good };
-    if (good >= 40) break;
+      for (const wd of l.words || []) if (wd.confidence > 75 && /[A-Za-z0-9]{3,}/.test(wd.text)) good++;
+    return { rot, good };
+  };
+  let best = { rot: null, good: -1 };
+  for (let i = 0; i < rots.length; i += workers.length) {
+    onProg(0.1 + 0.1 * (i / rots.length), "Finding which way up the page is…");
+    const res = await Promise.all(workers.map((w, k) => (rots[i + k] != null ? probe(w, rots[i + k]) : null)));
+    for (const r of res) if (r && r.good > best.good) best = r;
+    if (best.good >= 25) break;
   }
-  return best.good >= 8 ? best.rot : null;
+  return best.good >= 6 ? best.rot : null;
 }
 
 /**
@@ -579,7 +598,23 @@ async function probeRotations(worker, img, rots, onProg) {
  * are bold and underlined, which a whole-page read tends to drop).
  * Returns [{ c, cs }] per row: cs = "kolli" | "paller" | "" (not found -> c = 1).
  */
-async function readCounts(page, cands, lines, recog, prog) {
+/** The x-range that holds the page's ink (the desk around the page thresholds to white). */
+function inkRange(bin, W, H) {
+  const col = new Float64Array(W);
+  const step = Math.max(1, Math.floor(H / 600));
+  for (let y = 0; y < H; y += step) { const o = y * W; for (let x = 0; x < W; x++) if (!bin[o + x]) col[x]++; }
+  const win = Math.max(5, Math.round(W / 60)), sm = new Float64Array(W);
+  let acc = 0;
+  for (let x = 0; x < W; x++) { acc += col[x]; if (x >= win) acc -= col[x - win]; sm[x] = acc / Math.min(win, x + 1); }
+  const sorted = Array.from(sm).sort((a, b) => a - b), thr = Math.max(1, sorted[Math.floor(W * 0.9)] * 0.12);
+  let a = 0, b = W - 1;
+  while (a < W - 1 && sm[a] < thr) a++;
+  while (b > a && sm[b] < thr) b--;
+  a = Math.max(0, a - win); // the smoothing window lags behind the real edge
+  return b - a > W * 0.25 ? [a, b] : [0, W];
+}
+
+async function readCounts(page, cands, lines, recog, prog, worker2) {
   const none = cands.map(() => ({ c: 1, cs: "" }));
   if (!cands.length) return none;
   const hs = cands.map((c) => c.bbox.y1 - c.bbox.y0).sort((a, b) => a - b), h = hs[hs.length >> 1];
@@ -601,13 +636,14 @@ async function readCounts(page, cands, lines, recog, prog) {
     return { x, y, s: best.s };
   });
   const yAt = (i, x) => lineA[i].y + lineA[i].s * (x - lineA[i].x);
-  const readBox = async (box, psm, whitelist, textH, target, mode) => {
+  const readBox = async (box, psm, whitelist, textH, target, mode, reader) => {
     box = { x0: Math.max(0, box.x0), x1: Math.min(page.W, box.x1), y0: Math.max(0, box.y0), y1: Math.min(page.H, box.y1) };
     if (box.x1 - box.x0 < 8 || box.y1 - box.y0 < 8) return { data: { text: "", blocks: [] }, words: [] }; // off the photo
     const crop = cropScaled(page, { ...box, textH }, target);
+    if (crop.W < 16 || crop.H < 10) return { data: { text: "", blocks: [] }, words: [] };
     const sc = crop.W / Math.max(1, Math.min(page.W, Math.ceil(box.x1)) - Math.max(0, Math.floor(box.x0)));
     const canvas = mode === "gray" ? crop.canvas : grayToCanvas(otsu(crop.gray), crop.W, crop.H);
-    const data = await recog(canvas, psm, whitelist, 0, 0, "");
+    const data = await recog(canvas, psm, whitelist, 0, 0, "", reader);
     const ox = Math.max(0, Math.floor(box.x0)), oy = Math.max(0, Math.floor(box.y0));
     const ws = linesFromBlocks(data).flatMap((l) => l.words).map((w) => ({
       text: w.text, x: ox + ((w.bbox.x0 + w.bbox.x1) / 2) / sc, y: oy + ((w.bbox.y0 + w.bbox.y1) / 2) / sc,
@@ -622,9 +658,15 @@ async function readCounts(page, cands, lines, recog, prog) {
   const x0 = Math.min(page.W - 1, cands[0].bbox.x1 + 2 * h), x1 = page.W;
   const yh0 = Math.min(yAt(0, x0), yAt(0, x1)), yh1 = Math.max(yAt(0, x0), yAt(0, x1));
   const band = { x0, x1, y0: yh0 - 5 * h, y1: yh1 - 0.5 * h };
-  let headWords = (await readBox(band, 11, "", 0.7 * h, 30, "otsu")).words; look(headWords);
-  if (!cols.kolli || !cols.paller) { const more = (await readBox(band, 4, "", 0.7 * h, 30, "gray")).words; headWords = headWords.concat(more); look(more); }
-  if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) {
+  const readBand = async (psm, target, mode) => {
+    if (!worker2) return (await readBox(band, psm, "", 0.7 * h, target, mode)).words;
+    const midX = (band.x0 + band.x1) / 2, ov = 6 * h;
+    const [a, b] = await Promise.all([readBox({ ...band, x1: midX + ov }, psm, "", 0.7 * h, target, mode),
+      readBox({ ...band, x0: midX - ov }, psm, "", 0.7 * h, target, mode, worker2)]);
+    return a.words.concat(b.words);
+  };
+  let headWords = await readBand(11, 24, "otsu"); look(headWords);
+  const gapReads = async () => {
     // a heading squeezed between table lines can be missed in a wide read: re-read the gaps
     // between the headings found on that row, close to the one we have
     const ref = cols.kolli || cols.paller;
@@ -636,29 +678,67 @@ async function readCounts(page, cands, lines, recog, prog) {
       if (cols.kolli && cols.paller) break;
       look((await readBox({ x0: gx0, x1: gx1, y0: ref.y - 1.3 * h, y1: ref.y + 1.3 * h }, 11, "", 0.7 * h, 40, "gray")).words);
     }
+  };
+  if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) await gapReads();
+  if (!cols.kolli && !cols.paller) {
+    // nothing found in the first wide read: one more in another mode, then the gaps again
+    const more = await readBand(4, 30, "gray"); headWords = headWords.concat(more); look(more);
+    if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) await gapReads();
   }
   if (window.LL_DEBUG) console.log("[dbg] count columns " + JSON.stringify(cols) + " colSlope " + colSlope.toFixed(4) + " h " + h +
     " rows " + JSON.stringify(lineA.map((a) => [Math.round(a.x), Math.round(a.y), a.s])));
   if (window.LL_NOHEAD) { delete cols.kolli; delete cols.paller; } // test hook: pretend the headings weren't read
   const spacing = Math.min(cols.kolli && cols.paller ? Math.abs(cols.kolli.x - cols.paller.x) : 5 * h, 6 * h);
 
-  // 2) each row's cell, digits only
-  const readCell = async (col, i) => {
-    if (!col) return 0;
-    const x = col.x + colSlope * (yAt(i, col.x) - col.y), y = yAt(i, x);
-    // counts are right-aligned under a centred heading: the cell reaches further right than left
-    const r = await readBox({ x0: x - 0.35 * spacing, x1: x + 0.62 * spacing, y0: y - 0.95 * h, y1: y + 0.95 * h }, 7, "0123456789", h, 34, "otsu");
-    const m = digitsOnly(r.data.text).match(/^\d{1,3}$/);
-    const v = m ? parseInt(m[0], 10) : 0;
-    return v >= 1 && v <= 999 ? v : 0;
+  // 2) each row's cell, digits only. Where a cell is actually found tells where that row
+  //    really is at this column (an angled photo bends the rows), so rows read later, and
+  //    rows read again, aim with that correction.
+  const found = []; // { y: row height on the page, dx, dy: found minus aimed }
+  const correction = (y) => {
+    if (!found.length) return { dx: 0, dy: 0 };
+    const mx = found.reduce((a, f) => a + f.dx, 0) / found.length;
+    if (found.length < 3) return { dx: mx, dy: found.reduce((a, f) => a + f.dy, 0) / found.length };
+    const n = found.length, my = found.reduce((a, f) => a + f.y, 0) / n, md = found.reduce((a, f) => a + f.dy, 0) / n;
+    let num = 0, den = 0; for (const f of found) { num += (f.y - my) * (f.dy - md); den += (f.y - my) ** 2; }
+    const b = den ? num / den : 0;
+    return { dx: mx, dy: md + b * (y - my) };
   };
-  const out = [];
-  for (let i = 0; i < cands.length; i++) {
-    prog(i / (2 * cands.length));
-    const k = cols.kolli ? await readCell(cols.kolli, i) : 0;
-    if (k) { out.push({ c: k, cs: "kolli" }); continue; }
-    const p = cols.paller ? await readCell(cols.paller, i) : 0;
-    out.push(p ? { c: p, cs: "paller" } : { c: 1, cs: "" });
+  const readCell = async (col, i, reader, tall) => {
+    if (!col) return 0;
+    const px = col.x + colSlope * (yAt(i, col.x) - col.y), py = yAt(i, px);
+    const corr = correction(py), x = px + corr.dx, y = py + corr.dy;
+    const hh = tall ? 1.7 * h : 0.95 * h;
+    // counts are right-aligned under a centred heading: the cell reaches further right than left
+    const r = await readBox({ x0: x - 0.35 * spacing, x1: x + 0.62 * spacing, y0: y - hh, y1: y + hh }, tall ? 11 : 7, "0123456789", h, 34, "otsu", reader);
+    let best = null;
+    for (const w of r.words) {
+      const t = G.cleanCell(w.text);
+      if (!/^\d{1,3}$/.test(t)) continue;
+      const d = Math.abs(w.y - y) + 0.3 * Math.abs(w.x - (x + 0.3 * spacing));
+      if (!best || d < best.d) best = { v: parseInt(t, 10), d, wx: w.x, wy: w.y };
+    }
+    if (!tall && !(digitsOnly(r.data.text).match(/^\d{1,3}$/))) best = null; // one clean number in the cell, nothing else
+    if (!best || !(best.v >= 1 && best.v <= 999)) return 0;
+    if (col === cols.kolli) found.push({ y: py, dx: best.wx - (px + 0.3 * spacing), dy: best.wy - py });
+    return best.v;
+  };
+  const out = cands.map(() => ({ c: 1, cs: "" }));
+  const pairs = async (rows, fn) => {
+    for (let k = 0; k < rows.length; k += worker2 ? 2 : 1) {
+      await Promise.all([fn(rows[k]), worker2 && k + 1 < rows.length ? fn(rows[k + 1], worker2) : null]);
+    }
+  };
+  const missing = () => cands.map((c, i) => i).filter((i) => !out[i].cs);
+  if (cols.kolli) {
+    prog(0);
+    await pairs(missing(), async (i, rd) => { const v = await readCell(cols.kolli, i, rd); if (v) out[i] = { c: v, cs: "kolli" }; });
+    // again with the correction learned from the cells that were found, then with a taller look
+    if (missing().length && found.length) await pairs(missing(), async (i, rd) => { const v = await readCell(cols.kolli, i, rd); if (v) out[i] = { c: v, cs: "kolli" }; });
+    if (missing().length) await pairs(missing(), async (i, rd) => { const v = await readCell(cols.kolli, i, rd, true); if (v) out[i] = { c: v, cs: "kolli" }; });
+  }
+  if (cols.paller && missing().length) {
+    prog(0.3);
+    await pairs(missing(), async (i, rd) => { const v = await readCell(cols.paller, i, rd); if (v) out[i] = { c: v, cs: "paller" }; });
   }
 
   // 3) backup for rows still without a count (e.g. the headings couldn't be read): read
@@ -695,59 +775,121 @@ async function readCounts(page, cands, lines, recog, prog) {
 
 async function readPage(file, onProg) {
   const worker = await getOcr();
+  const worker2P = getOcr2(); // starts in the background on the first page
   onProg(0.05, "Preparing photo…");
   const img = await decodeImage(file);
-  let pref = 0;
-  try { pref = [0, 90, 180, 270].includes(Number(localStorage.getItem(ROT_KEY))) ? Number(localStorage.getItem(ROT_KEY)) : 0; } catch (e) {}
+  let pref = 90; // the app asks for sideways photos; the way that worked last time is remembered
+  try { const r = localStorage.getItem(ROT_KEY); if (r !== null && [0, 90, 180, 270].includes(Number(r))) pref = Number(r); } catch (e) {}
 
-  const recog = async (canvas, psm, whitelist, from, to, label) => {
-    ocrProgress = (m) => { if (m.status === "recognizing text") onProg(from + (to - from) * (m.progress || 0), label); };
-    await worker.setParameters({ tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: whitelist,
-      preserve_interword_spaces: "1", user_defined_dpi: "300" });
-    try { return (await worker.recognize(canvas, {}, { text: true, blocks: true })).data; }
-    finally { ocrProgress = null; }
+  const T = { t0: performance.now(), reads: [] }; // timing (shown with LL_DEBUG)
+  const recog = async (canvas, psm, whitelist, from, to, label, w) => {
+    if (label) ocrProgress = (m) => { if (m.status === "recognizing text") onProg(from + (to - from) * (m.progress || 0), label); };
+    const opts = { tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: whitelist, preserve_interword_spaces: "1", user_defined_dpi: "300" };
+    const t = performance.now();
+    try { return (await (w || worker).recognize(canvas, opts, { text: true, blocks: true })).data; }
+    finally { if (label) ocrProgress = null; T.reads.push([T.step || "?", psm, canvas.width + "x" + canvas.height, Math.round(performance.now() - t)]); }
   };
+  /** Read the columns x0..x1 of a thresholded page. With two readers, the area is cut in two
+   *  at a blank line between text lines and both halves are read at the same time. */
+  const readArea = async (page, arr, x0, x1, psm, whitelist, from, to, label) => {
+    const w2 = await worker2P, w = x1 - x0;
+    const part = async (ya, yb, reader, lab) => {
+      const sub = new Uint8Array(w * (yb - ya));
+      for (let y = ya; y < yb; y++) sub.set(arr.subarray(y * page.W + x0, y * page.W + x1), (y - ya) * w);
+      let c = grayToCanvas(sub, w, yb - ya);
+      const data = await recog(c, psm, whitelist, from, to, lab, reader);
+      c.width = c.height = 0; c = null;
+      return linesFromBlocks(data).map((l) => ({ words: l.words.map((wd) => ({ text: wd.text,
+        bbox: { x0: wd.bbox.x0 + x0, x1: wd.bbox.x1 + x0, y0: wd.bbox.y0 + ya, y1: wd.bbox.y1 + ya } })) }));
+    };
+    if (!w2 || page.H < 400) return part(0, page.H, worker, label);
+    // the emptiest pixel row near the middle, so no text line is cut
+    let cut = page.H >> 1, least = Infinity;
+    for (let y = Math.round(page.H * 0.4); y < Math.round(page.H * 0.6); y++) {
+      let n = 0; const o = y * page.W; for (let x = x0; x < x1; x++) if (!arr[o + x]) n++;
+      if (n < least) { least = n; cut = y; }
+    }
+    const ov = 40;
+    const [top, bottom] = await Promise.all([part(0, Math.min(page.H, cut + ov), worker, label), part(Math.max(0, cut - ov), page.H, w2, "")]);
+    const keep = (lines, test) => lines.map((l) => ({ words: l.words.filter((wd) => test((wd.bbox.y0 + wd.bbox.y1) / 2)) })).filter((l) => l.words.length);
+    return keep(top, (y) => y < cut).concat(keep(bottom, (y) => y >= cut));
+  };
+  const mark = (name) => { T.step = name; };
 
   const cy = (c) => (c.bbox.y0 + c.bbox.y1) / 2;
   const sameRow = (a, b) => Math.abs(cy(a) - cy(b)) < 0.7 * Math.max(a.bbox.y1 - a.bbox.y0, b.bbox.y1 - b.bbox.y0) &&
     a.bbox.x0 < b.bbox.x1 && a.bbox.x1 > b.bbox.x0;
 
   // Pass 1: the whole page, the right way up.
-  const firstPass = async (rot, from, to) => {
-    const page = toGray(img, 3500, rot);
-    const bin = adaptive(page.gray, page.W, page.H, Math.max(8, Math.round(Math.max(page.W, page.H) / 40)), 0.12);
-    let binCanvas = grayToCanvas(bin, page.W, page.H);
-    let lines = linesFromBlocks(await recog(binCanvas, 11, "", from, to, "Reading page…"));
-    let cands = G.candidatesFromLines(lines);
-    if (!cands.length) { // sparse mode found nothing number-like: try block mode once
-      lines = linesFromBlocks(await recog(binCanvas, 6, "", to, to + 0.05, "Reading page again…"));
-      cands = G.candidatesFromLines(lines);
+  // Reading every word on the page is what takes time, and only the left part (order and
+  // consignment numbers) is needed here: read that first, the whole page only if needed.
+  const readRegion = (page, bin, x0, x1, psm, from, to, label) => readArea(page, bin, x0, x1, psm, "", from, to, label);
+  const pages = {}; // the thresholded page per rotation, made once
+  const pageAt = (rot) => {
+    if (!pages[rot]) {
+      const page = toGray(img, 3500, rot);
+      const bin = adaptive(page.gray, page.W, page.H, Math.max(8, Math.round(Math.max(page.W, page.H) / 40)), 0.12);
+      pages[rot] = { page, bin, ink: inkRange(bin, page.W, page.H) };
     }
-    binCanvas.width = binCanvas.height = 0; binCanvas = null;
+    return pages[rot];
+  };
+  const firstPass = async (rot, from, to, whole) => {
+    const { page, bin, ink: [ix0, ix1] } = pageAt(rot);
+    let lines, cands, region;
+    if (!whole) {
+      const lx1 = Math.min(page.W, Math.round(ix0 + 0.42 * (ix1 - ix0)) + 20);
+      lines = await readRegion(page, bin, Math.max(0, ix0 - 20), lx1, 11, from, to, "Reading page…");
+      cands = G.candidatesFromLines(lines); region = "left";
+    } else {
+      // not the usual layout: read the whole page
+      lines = await readRegion(page, bin, 0, page.W, 11, from, to, "Reading the whole page…");
+      cands = G.candidatesFromLines(lines); region = "page";
+      if (!cands.length) { // sparse mode found nothing number-like: try block mode once
+        lines = await readRegion(page, bin, 0, page.W, 6, to, to + 0.05, "Reading page again…");
+        cands = G.candidatesFromLines(lines); region = "page6";
+      }
+    }
+    if (window.LL_DEBUG) console.log("[dbg] first pass rot " + rot + " region " + region + " ink " + ix0 + "-" + ix1 + " of " + page.W + " cands " + cands.length);
     return { rot, page, bin, lines, cands, score: cands.filter((c) => c.valid).length * 3 + cands.length };
   };
+  const weak = (f) => f.cands.length < 3 && f.cands.filter((c) => c.valid).length < 2;
+  mark("pass1");
   let fp = await firstPass(pref, 0.1, 0.5);
-  if (fp.cands.length < 3 && fp.cands.filter((c) => c.valid).length < 2) { // found (almost) nothing: maybe sideways
-    const rot = await probeRotations(worker, img, [0, 90, 270, 180].filter((r) => r !== pref), onProg);
-    if (rot !== null) { const fp2 = await firstPass(rot, 0.2, 0.6); if (fp2.score > fp.score) fp = fp2; }
+  if (weak(fp)) {
+    // found (almost) nothing: probably held the other way — find which way up the text is
+    const w2 = await worker2P;
+    const rot = await probeRotations(w2 ? [worker, w2] : [worker], img, [0, 90, 270, 180].filter((r) => r !== pref), onProg);
+    if (rot !== null) { const fp2 = await firstPass(rot, 0.2, 0.5); if (fp2.score > fp.score) fp = fp2; }
+    if (weak(fp)) { const fp3 = await firstPass(fp.rot, 0.2, 0.55, true); if (fp3.score > fp.score) fp = fp3; }
   }
+  for (const r of Object.keys(pages)) if (Number(r) !== fp.rot) delete pages[r]; // free memory
   const imgW = img.width || img.naturalWidth, imgH = img.height || img.naturalHeight;
   if (img.close) img.close();
   if (fp.cands.length) { try { localStorage.setItem(ROT_KEY, String(fp.rot)); } catch (e) {} }
   const page = fp.page, bin = fp.bin;
   let lines = fp.lines, cands = fp.cands;
 
+  mark("strip");
   // Pass 1b: a second, digits-only look at just the number column. Its reads with a
   // correct check digit are taken directly; the others count as "votes" below.
   let stripCands = [];
-  if (cands.length) {
-    const hs = cands.map((c) => c.bbox.y1 - c.bbox.y0).sort((a, b) => a - b), hMed = hs[hs.length >> 1];
-    const sx0 = Math.max(0, Math.floor(Math.min(...cands.map((c) => c.bbox.x0)) - 2.5 * hMed));
-    const sx1 = Math.min(page.W, Math.ceil(Math.max(...cands.map((c) => c.bbox.x1)) + 1.5 * hMed));
-    const sw = sx1 - sx0, strip = new Uint8Array(sw * page.H);
-    for (let y = 0; y < page.H; y++) strip.set(bin.subarray(y * page.W + sx0, y * page.W + sx1), y * sw);
-    const stripLines = linesFromBlocks(await recog(grayToCanvas(strip, sw, page.H), 6, "0123456789", 0.7, 0.8, "Double-checking numbers…"))
-      .map((l) => ({ words: l.words.map((w) => ({ text: w.text, bbox: { x0: w.bbox.x0 + sx0, x1: w.bbox.x1 + sx0, y0: w.bbox.y0, y1: w.bbox.y1 } })) }));
+  const med = (a) => a.slice().sort((p, q) => p - q)[a.length >> 1];
+  // the number column: candidates near the typical position (a phone number elsewhere doesn't widen it)
+  const colC = cands.length ? med(cands.map((c) => (c.bbox.x0 + c.bbox.x1) / 2)) : 0;
+  const colW = cands.length ? med(cands.map((c) => c.bbox.x1 - c.bbox.x0)) : 0;
+  const inCol = cands.filter((c) => Math.abs((c.bbox.x0 + c.bbox.x1) / 2 - colC) < 1.2 * colW + 0.05 * page.W);
+  // skip the second look when every row already read cleanly and no row seems to be missing
+  const ys = inCol.map((c) => c.bbox.y0).sort((p, q) => p - q), gaps = ys.slice(1).map((y, i) => y - ys[i]);
+  const gapMissing = gaps.length >= 2 && Math.max(...gaps) > 1.6 * med(gaps);
+  // Always worth it: an independent second read is what catches a misread that passes the
+  // check digit by luck (about 1 misread in 10) and rows the first read missed.
+  const needStrip = inCol.length > 0;
+  if (window.LL_DEBUG) console.log("[dbg] strip " + (needStrip ? "yes" : "skipped") + " (rows " + inCol.length + ", gapMissing " + gapMissing + ")");
+  if (needStrip) {
+    const hs = inCol.map((c) => c.bbox.y1 - c.bbox.y0).sort((a, b) => a - b), hMed = hs[hs.length >> 1];
+    const sx0 = Math.max(0, Math.floor(Math.min(...inCol.map((c) => c.bbox.x0)) - 2.5 * hMed));
+    const sx1 = Math.min(page.W, Math.ceil(Math.max(...inCol.map((c) => c.bbox.x1)) + 1.5 * hMed));
+    const stripLines = await readArea(page, bin, sx0, sx1, 6, "0123456789", 0.6, 0.7, "Double-checking numbers…");
     stripCands = G.candidatesFromLines(stripLines);
     for (const c2 of stripCands.filter((c) => c.valid)) {
       if (cands.some((c) => c.valid && c.digits === c2.digits)) continue;
@@ -784,7 +926,9 @@ async function readPage(file, onProg) {
   // Settle every unchecked read: a close-up digits-only re-read either yields a number
   // with a correct check digit, or two independent reads agree on the last 7 digits.
   // How many labels to expect per number: the Kolli column, or Paller when Kolli is empty.
-  const counts = await readCounts(page, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"));
+  mark("counts");
+  const counts = await readCounts(page, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"), await worker2P);
+  mark("fix");
   const meta = { w: imgW, h: imgH, counts: counts.found || "" };
   const countOf = new Map(cands.map((c, i) => [c, counts[i]]));
   const kolli = counts.map((x) => (x.cs === "kolli" ? x.c : null)), paller = counts.map((x) => (x.cs === "paller" ? x.c : null));
@@ -797,14 +941,13 @@ async function readPage(file, onProg) {
     console.log("[dbg] smallnums near row1 " + JSON.stringify(ws.filter((w) => /^\W*\d{1,3}\W*$/.test(w.text) && Math.abs((w.bbox.y0 + w.bbox.y1) / 2 - (c0.bbox.y0 + c0.bbox.y1) / 2) < 250).map((w) => [w.text, Math.round(w.bbox.x0), Math.round(w.bbox.y0), Math.round(w.bbox.x1), Math.round(w.bbox.y1)])));
   }
 
-  const out = [];
-  out.meta = meta;
   const bad = cands.filter((c) => !c.valid || c.conflict);
   let done = 0;
-  for (const c of cands) {
+  const w2 = await worker2P;
+  const settle = async (c, reader) => {
     const o = G.orderAbove(c, lines);
     const cnt = countOf.get(c);
-    if (c.valid && !c.conflict) { out.push({ n: c.digits, o, valid: true, ...cnt }); continue; }
+    if (c.valid && !c.conflict) return { n: c.digits, o, valid: true, ...cnt };
     const votes = [c.digits];
     if (c.conflict) votes.push(c.conflict);
     else for (const s2 of stripCands) if (!s2.valid && sameRow(s2, c)) votes.push(s2.digits);
@@ -831,7 +974,7 @@ async function readPage(file, onProg) {
     ];
     for (let v = 0; v < variants.length && !fixed && !partial; v++) {
       const from = 0.8 + 0.19 * (done / bad.length), to = 0.8 + 0.19 * ((done + 1) / bad.length); // after kolli
-      const read = digitsOnly((await recog(variants[v](), 7, "0123456789", from, to, "Checking numbers…")).text);
+      const read = digitsOnly((await recog(variants[v](), 7, "0123456789", from, to, reader ? "" : "Checking numbers…", reader)).text);
       fixed = validWindow(read, c.digits);
       if (fixed && c.conflict && fixed !== c.digits && fixed !== c.conflict) fixed = null; // a third reading: no
       if (c.conflict && !fixed && read.length >= G.TAIL) {
@@ -843,12 +986,25 @@ async function readPage(file, onProg) {
     }
     done++;
     if (window.LL_DEBUG) console.log("[ocr] row", c.digits, "votes", JSON.stringify(votes), "fixed", fixed, "partial", partial);
-    if (fixed) out.push({ n: fixed, o, valid: true, ...cnt });
-    else if (partial) out.push({ n: partial, o, valid: true, partial: true, ...cnt });
-    else out.push({ n: c.digits, o, valid: false, alt: c.conflict || null, crop: crop.canvas.toDataURL("image/jpeg", 0.85), ...cnt });
+    if (fixed) return { n: fixed, o, valid: true, ...cnt };
+    if (partial) return { n: partial, o, valid: true, partial: true, ...cnt };
+    return { n: c.digits, o, valid: false, alt: c.conflict || null, crop: crop.canvas.toDataURL("image/jpeg", 0.85), ...cnt };
+  };
+  // misread numbers are re-read two at a time when there are two readers
+  const results = new Array(cands.length);
+  const todo = cands.map((c, i) => i).filter((i) => !cands[i].valid || cands[i].conflict);
+  cands.forEach((c, i) => { if (c.valid && !c.conflict) results[i] = null; });
+  for (let k = 0; k < todo.length; k += w2 ? 2 : 1) {
+    await Promise.all([settle(cands[todo[k]]).then((r) => { results[todo[k]] = r; }),
+      w2 && k + 1 < todo.length ? settle(cands[todo[k + 1]], w2).then((r) => { results[todo[k + 1]] = r; }) : null]);
   }
-  // restore defaults for the next page
-  await worker.setParameters({ tessedit_char_whitelist: "", tessedit_pageseg_mode: "11" });
+  const out = [];
+  for (let i = 0; i < cands.length; i++) out.push(results[i] || (await settle(cands[i])));
+  if (window.LL_DEBUG) {
+    const by = {}; for (const [st, , , ms] of T.reads) by[st] = (by[st] || 0) + ms;
+    console.log("[time] total " + Math.round(performance.now() - T.t0) + " ms; OCR by step " + JSON.stringify(by) + "; reads " + JSON.stringify(T.reads));
+  }
+
   onProg(1, "");
   out.meta = meta;
   return out;
@@ -875,6 +1031,7 @@ function addFiles(files) {
 async function processPage(p, file, gen) {
   if (gen !== draft.gen) return;
   p.status = "reading"; p.msg = "Loading text reader…"; renderPages();
+  const t0 = Date.now();
   try {
     const res = await readPage(file, (prog, msg) => {
       if (gen !== draft.gen) return;
@@ -900,6 +1057,7 @@ async function processPage(p, file, gen) {
     p.bad = res.length === 0;
     const m = res.meta || {};
     p.size = m.w ? `${m.w}×${m.h}` : "";
+    p.secs = ((Date.now() - t0) / 1000).toFixed(1);
     if (res.length && !m.counts) {
       p.warn = "Kolli column not found on this photo, so every count is set to 1 (tap a count to change it). " +
         "Hold the phone upright and photograph the page sideways, so the whole page with the Kolli column fills the picture.";
@@ -926,7 +1084,8 @@ function renderPages() {
     const li = el("li"); li.dataset.page = p.id;
     const img = el("img"); img.src = p.url; img.alt = "Page " + p.num;
     const main = el("div", "p-main");
-    main.append(el("div", "p-title", "Page " + p.num + (p.size ? "  ·  " + p.size + " px" : "")), el("div", "p-status" + (p.bad ? " bad" : ""), p.msg));
+    main.append(el("div", "p-title", "Page " + p.num + (p.secs ? `  ·  read in ${p.secs} s` : "")), el("div", "p-status" + (p.bad ? " bad" : ""), p.msg));
+    if (p.size) main.append(el("div", "p-size", `photo ${p.size} px`));
     if (p.warn) main.append(el("div", "p-warn", p.warn));
     if (p.file && (p.status === "done" || p.status === "error")) {
       // send the exact photo the app read (to report a problem)
