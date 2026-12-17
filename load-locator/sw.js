@@ -3,7 +3,7 @@
  * vendor/ + icons/: pinned files, served from cache first.
  * Bump VERSION whenever any file in PRECACHE changes.
  */
-const VERSION = "loadlocator-v1.4.1";
+const VERSION = "loadlocator-v1.5.0";
 const PRECACHE = [
   "./", "index.html", "app.js", "app.css", "gs1.js", "manifest.webmanifest",
   "icons/icon-192.png", "icons/icon-512.png",

@@ -33,8 +33,11 @@ SSCC, so they need the carrier's label.
 
 ## Kolli counts
 
-When the photo shows the whole page, the app also reads each row's **Kolli** column (or
-**Paller** when Kolli is empty). Every scanned label then counts one kolli. The scan shows
+When the photo shows the whole page, the app also reads each row's **Kolli** count (or
+**Paller** when Kolli is empty). The Kolli numbers are printed bold with a line under them,
+so the app finds those lines on the photo first (no text reading needed), lines them up
+into a column and reads just the number above each line. The column headings are only
+read for rows where that finds nothing. Every scanned label then counts one kolli. The scan shows
 **1/2**, **2/2** and so on, and *Not scanned* lists what is still missing. Each kolli label
 has its own pallet ID (the `(00)` SSCC barcode next to the `(401)` one). The app uses it to
 recognise the same label scanned twice, so that scan isn't counted again. Pages

@@ -188,4 +188,28 @@ t("backup count reading from a whole row line", () => {
   assert.strictEqual(G.countsFromRow(row("N 1 2174418 Coolingpartner avd. Asker TERMINAL 1, B6 LANTMANNEN UNIBAKE")), null); // no count columns
 });
 
+t("finds the line under a bold number, not letters' feet or table lines", () => {
+  // a small page, 0 = ink; text height 25 px
+  const W = 400, H = 120, h = 25, bin = new Uint8Array(W * H).fill(255);
+  const box = (x0, y0, x1, y1) => { for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) bin[y * W + x] = 0; };
+  // a bold "1" (stem and foot), a 1-px gap, then its underline
+  box(60, 40, 67, 63); box(55, 64, 72, 69); box(52, 71, 76, 75);
+  // an "L": its foot is joined to the stem (no gap above the foot)
+  box(150, 40, 153, 72); box(150, 70, 168, 72);
+  // a "7": its top bar has nothing above it, and the stroke goes down from it
+  box(220, 40, 236, 43); box(230, 44, 234, 65);
+  // a table line across the page
+  box(0, 100, W - 1, 101);
+  const segs = G.findUnderlines(bin, W, H, h, 0, W);
+  assert.deepStrictEqual(segs, [{ x0: 52, x1: 76, y0: 71, y1: 75 }]);
+  // only the rows and columns asked for are searched
+  assert.deepStrictEqual(G.findUnderlines(bin, W, H, h, 100, W), []);
+  assert.deepStrictEqual(G.findUnderlines(bin, W, H, h, 0, W, 0, 60), []);
+});
+
+t("column tilt ignores one number read with a stray character in front", () => {
+  const pts = [[100, 50], [200, 52], [300, 54], [400, 56], [500, 20], [600, 60], [700, 62]]; // [y, x0]
+  assert.ok(Math.abs(G.slopeXY(pts) - 0.02) < 1e-9);
+});
+
 console.log(`\n${n} tests passed`);

@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.4.1"; // keep in step with sw.js VERSION and the ?v= in index.html
+const APP_VERSION = "1.5.0"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -646,7 +646,7 @@ function inkRange(bin, W, H) {
   return b - a > W * 0.25 ? [a, b] : [0, W];
 }
 
-async function readCounts(page, cands, lines, recog, prog, pool) {
+async function readCounts(page, bin, cands, lines, recog, prog, pool) {
   const none = cands.map(() => ({ c: 1, cs: "" }));
   if (!cands.length) return none;
   const hs = cands.map((c) => c.bbox.y1 - c.bbox.y0).sort((a, b) => a - b), h = hs[hs.length >> 1];
@@ -683,43 +683,108 @@ async function readCounts(page, cands, lines, recog, prog, pool) {
     return { data, words: ws };
   };
 
-  // 1) find the "Kolli" and "Paller" headings in the heading row just above the first row
+  const out = cands.map(() => ({ c: 1, cs: "" }));
+  const missing = () => cands.map((c, i) => i).filter((i) => !out[i].cs);
+  const med = (a) => a.slice().sort((p, q) => p - q)[a.length >> 1];
   prog(0);
-  const cols = {};
-  const look = (ws) => { for (const w of ws) for (const name of ["kolli", "paller"]) if (!cols[name] && G.looksLike(w.text, name)) cols[name] = { x: w.x, y: w.y }; };
-  const x0 = Math.min(page.W - 1, cands[0].bbox.x1 + 2 * h), x1 = page.W;
-  const yh0 = Math.min(yAt(0, x0), yAt(0, x1)), yh1 = Math.max(yAt(0, x0), yAt(0, x1));
-  const band = { x0, x1, y0: yh0 - 5 * h, y1: yh1 - 0.5 * h };
-  const readBand = async (psm, target, mode) => {
-    // with several readers, read it in overlapping pieces side by side
-    const n = Math.max(1, Math.min(pool.size, 3)), step = (band.x1 - band.x0) / n, ov = 6 * h;
-    const parts = await Promise.all(Array.from({ length: n }, (_, k) => readBox({ ...band,
-      x0: k ? band.x0 + k * step - ov : band.x0, x1: k < n - 1 ? band.x0 + (k + 1) * step + ov : band.x1 }, psm, "", 0.7 * h, target, mode)));
-    return parts.flatMap((r) => r.words);
-  };
-  let headWords = await readBand(11, 24, "otsu"); look(headWords);
-  const gapReads = async () => {
-    // a heading squeezed between table lines can be missed in a wide read: re-read the gaps
-    // between the headings found on that row, close to the one we have
-    const ref = cols.kolli || cols.paller;
-    const row = headWords.filter((w) => Math.abs(w.y - ref.y) < 1.2 * h && Math.abs(w.x - ref.x) < 14 * h).sort((p, q) => p.x0 - q.x0);
-    const gaps = [];
-    for (let i = 0; i + 1 < row.length; i++) if (row[i + 1].x0 - row[i].x1 > 1.5 * h) gaps.push([row[i].x1 - 0.3 * h, row[i + 1].x0 + 0.3 * h]);
-    if (row.length) { gaps.push([row[0].x0 - 6 * h, row[0].x0 + 0.3 * h]); gaps.push([row[row.length - 1].x1 - 0.3 * h, row[row.length - 1].x1 + 6 * h]); }
-    for (const [gx0, gx1] of gaps.slice(0, 8)) {
-      if (cols.kolli && cols.paller) break;
-      look((await readBox({ x0: gx0, x1: gx1, y0: ref.y - 1.3 * h, y1: ref.y + 1.3 * h }, 11, "", 0.7 * h, 40, "gray")).words);
+
+  // 0) The Kolli numbers are printed bold with a line under them. Find those lines on the
+  //    page (pixels only, no reading), keep the ones standing in one column, one under each
+  //    row's first line, and read just the number above each line.
+  let underlined = 0, ulCol = null;
+  if (bin && !window.LL_NOUNDERLINE) {
+    const ys = cands.map((c, i) => yAt(i, page.W / 2)).sort((p, q) => p - q);
+    const rowGap = ys.length > 1 ? med(ys.slice(1).map((y, i) => y - ys[i])) : 4 * h;
+    const xFrom = med(cands.map((c) => c.bbox.x1)) + 2 * h, xTo = page.W - 0.01 * page.W, last = cands.length - 1;
+    const yTop = Math.min(yAt(0, xFrom), yAt(0, xTo)) - 2 * h, yEnd = Math.max(yAt(last, xFrom), yAt(last, xTo)) + 3 * h;
+    const segs = G.findUnderlines(bin, page.W, page.H, h, xFrom, xTo, yTop, yEnd);
+    const bars = [];
+    for (const s of segs) {
+      if (s.x1 - s.x0 < 0.7 * h) continue; // a line under even one bold digit is about a text height long
+      const xc = (s.x0 + s.x1) / 2, yc = (s.y0 + s.y1) / 2;
+      // its row: the line sits just under the row's first line (with room for a skewed photo)
+      let row = -1, bd = Infinity;
+      for (let i = 0; i < cands.length; i++) { const d = Math.abs(yc - yAt(i, xc) - 0.6 * h); if (d < bd) { bd = d; row = i; } }
+      if (bd > Math.max(1.4 * h, 0.45 * rowGap)) continue;
+      bars.push({ s, row, xc, yc, d: yc - yAt(row, xc) });
     }
-  };
-  if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) await gapReads();
-  if (!cols.kolli && !cols.paller) {
-    // nothing found in the first wide read: one more in another mode, then the gaps again
-    const more = await readBand(4, 30, "gray"); headWords = headWords.concat(more); look(more);
-    if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) await gapReads();
+    // The column: of the lines through the right ends of two bars (counts are right-aligned),
+    // the one passing right ends in the most rows. It has its own tilt: on a photo taken at
+    // an angle, the columns on the right lean differently from the number column.
+    const fit = (A, sl) => {
+      const per = new Map(); let err = 0;
+      for (const q of bars) {
+        if (Math.abs(q.s.x1 - (A.s.x1 + sl * (q.yc - A.yc))) > 0.6 * h) continue;
+        const o = per.get(q.row);
+        if (!o || Math.abs(q.d - 0.6 * h) < Math.abs(o.d - 0.6 * h)) per.set(q.row, q);
+      }
+      for (const q of per.values()) err += Math.abs(q.s.x1 - (A.s.x1 + sl * (q.yc - A.yc)));
+      if (!ulCol || per.size > ulCol.per.size || (per.size === ulCol.per.size && err < ulCol.err)) ulCol = { per, err, x: A.s.x1, y: A.yc, s: sl };
+    };
+    for (let a = 0; a < bars.length; a++) for (let b = a + 1; b < bars.length; b++) {
+      const A = bars[a], B = bars[b], sl = (B.s.x1 - A.s.x1) / (B.yc - A.yc);
+      if (A.row !== B.row && Math.abs(sl) <= 0.12) fit(A, sl);
+    }
+    if (!ulCol && cands.length <= 2) for (const A of bars) fit(A, colSlope); // one row: no pair to line up
+    const enough = cands.length >= 3 ? Math.max(2, Math.ceil(0.4 * cands.length)) : 1;
+    if (window.LL_DEBUG) console.log("[dbg] underlines " + segs.length + " bars " + bars.length + " column " +
+      (ulCol ? Math.round(ulCol.x) + "," + Math.round(ulCol.y) + " tilt " + ulCol.s.toFixed(3) + " rows " + ulCol.per.size + "/" + cands.length : "none"));
+    if (ulCol && ulCol.per.size < enough) ulCol = null;
+    if (ulCol) {
+      await Promise.all([...ulCol.per.values()].map((b) => pool.run(async (rd) => {
+        const r = await readBox({ x0: b.s.x0 - 0.3 * h, x1: b.s.x1 + 0.3 * h, y0: b.s.y0 - 1.6 * h, y1: b.s.y0 - 1 }, 7, "0123456789", h, 34, "otsu", rd);
+        const t = digitsOnly(r.data.text), v = parseInt(t, 10);
+        if (window.LL_DEBUG) console.log("[dbg] underlined row " + b.row + " read " + JSON.stringify(r.data.text.trim()));
+        if (/^\d{1,3}$/.test(t) && v >= 1) { out[b.row] = { c: v, cs: "kolli" }; underlined++; b.ok = true; }
+      })));
+    }
   }
-  if (window.LL_DEBUG) console.log("[dbg] count columns " + JSON.stringify(cols) + " colSlope " + colSlope.toFixed(4) + " h " + h +
-    " rows " + JSON.stringify(lineA.map((a) => [Math.round(a.x), Math.round(a.y), a.s])));
-  if (window.LL_NOHEAD) { delete cols.kolli; delete cols.paller; } // test hook: pretend the headings weren't read
+
+  // 1) Rows still without a count: read the cell where the Kolli column is (from the lines
+  //    found above, else from the "Kolli" heading), then "Paller" where Kolli is empty.
+  //    The headings are found with a close-up read of the heading row above the first row.
+  const cols = {};
+  let headingsRead = false;
+  const findHeadings = async () => {
+    headingsRead = true;
+    const look = (ws) => { for (const w of ws) for (const name of ["kolli", "paller"]) if (!cols[name] && G.looksLike(w.text, name)) cols[name] = { x: w.x, y: w.y }; };
+    const x0 = Math.min(page.W - 1, cands[0].bbox.x1 + 2 * h), x1 = page.W;
+    const yh0 = Math.min(yAt(0, x0), yAt(0, x1)), yh1 = Math.max(yAt(0, x0), yAt(0, x1));
+    const band = { x0, x1, y0: yh0 - 5 * h, y1: yh1 - 0.5 * h };
+    const readBand = async (psm, target, mode) => {
+      // with several readers, read it in overlapping pieces side by side
+      const n = Math.max(1, Math.min(pool.size, 3)), step = (band.x1 - band.x0) / n, ov = 6 * h;
+      const parts = await Promise.all(Array.from({ length: n }, (_, k) => readBox({ ...band,
+        x0: k ? band.x0 + k * step - ov : band.x0, x1: k < n - 1 ? band.x0 + (k + 1) * step + ov : band.x1 }, psm, "", 0.7 * h, target, mode)));
+      return parts.flatMap((r) => r.words);
+    };
+    let headWords = await readBand(11, 24, "otsu"); look(headWords);
+    const gapReads = async () => {
+      // a heading squeezed between table lines can be missed in a wide read: re-read the gaps
+      // between the headings found on that row, close to the one we have
+      const ref = cols.kolli || cols.paller;
+      const row = headWords.filter((w) => Math.abs(w.y - ref.y) < 1.2 * h && Math.abs(w.x - ref.x) < 14 * h).sort((p, q) => p.x0 - q.x0);
+      const gaps = [];
+      for (let i = 0; i + 1 < row.length; i++) if (row[i + 1].x0 - row[i].x1 > 1.5 * h) gaps.push([row[i].x1 - 0.3 * h, row[i + 1].x0 + 0.3 * h]);
+      if (row.length) { gaps.push([row[0].x0 - 6 * h, row[0].x0 + 0.3 * h]); gaps.push([row[row.length - 1].x1 - 0.3 * h, row[row.length - 1].x1 + 6 * h]); }
+      for (const [gx0, gx1] of gaps.slice(0, 8)) {
+        if (cols.kolli && cols.paller) break;
+        look((await readBox({ x0: gx0, x1: gx1, y0: ref.y - 1.3 * h, y1: ref.y + 1.3 * h }, 11, "", 0.7 * h, 40, "gray")).words);
+      }
+    };
+    if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) await gapReads();
+    if (!cols.kolli && !cols.paller) {
+      // nothing found in the first wide read: one more in another mode, then the gaps again
+      const more = await readBand(4, 30, "gray"); headWords = headWords.concat(more); look(more);
+      if ((!cols.kolli || !cols.paller) && (cols.kolli || cols.paller)) await gapReads();
+    }
+    if (window.LL_DEBUG) console.log("[dbg] count columns " + JSON.stringify(cols) + " colSlope " + colSlope.toFixed(4) + " h " + h +
+      " rows " + JSON.stringify(lineA.map((a) => [Math.round(a.x), Math.round(a.y), a.s])));
+    if (window.LL_NOHEAD) { delete cols.kolli; delete cols.paller; } // test hook: pretend the headings weren't read
+  };
+  // where the heading's centre would be: the counts end about 2.2 text heights right of it
+  let kolliCol = ulCol ? { x: ulCol.x - 2.2 * h, y: ulCol.y, s: ulCol.s } : null;
+  if (!kolliCol && missing().length) { await findHeadings(); kolliCol = cols.kolli || null; }
   const spacing = Math.min(cols.kolli && cols.paller ? Math.abs(cols.kolli.x - cols.paller.x) : 5 * h, 6 * h);
 
   // 2) each row's cell, digits only. Where a cell is actually found tells where that row
@@ -737,7 +802,7 @@ async function readCounts(page, cands, lines, recog, prog, pool) {
   };
   const readCell = async (col, i, reader, tall) => {
     if (!col) return 0;
-    const px = col.x + colSlope * (yAt(i, col.x) - col.y), py = yAt(i, px);
+    const px = col.x + (col.s != null ? col.s : colSlope) * (yAt(i, col.x) - col.y), py = yAt(i, px);
     const corr = correction(py), x = px + corr.dx, y = py + corr.dy;
     const hh = tall ? 1.7 * h : 0.95 * h;
     // counts are right-aligned under a centred heading: the cell reaches further right than left
@@ -751,21 +816,26 @@ async function readCounts(page, cands, lines, recog, prog, pool) {
     }
     if (!tall && !(digitsOnly(r.data.text).match(/^\d{1,3}$/))) best = null; // one clean number in the cell, nothing else
     if (!best || !(best.v >= 1 && best.v <= 999)) return 0;
-    if (col === cols.kolli) found.push({ y: py, dx: best.wx - (px + 0.3 * spacing), dy: best.wy - py });
+    if (col === kolliCol) found.push({ y: py, dx: best.wx - (px + 0.3 * spacing), dy: best.wy - py });
     return best.v;
   };
-  const out = cands.map(() => ({ c: 1, cs: "" }));
+  // the numbers read above their lines show where the cells are
+  if (ulCol) for (const b of ulCol.per.values()) {
+    if (!b.ok) continue;
+    const px = kolliCol.x + kolliCol.s * (yAt(b.row, kolliCol.x) - kolliCol.y), py = yAt(b.row, px);
+    found.push({ y: py, dx: b.xc - (px + 0.3 * spacing), dy: b.s.y0 - 0.55 * h - py });
+  }
   // every row on the next free reader (a row's cell is aimed when its read starts, so it
   // uses the correction learned from the rows read before it)
   const pairs = (rows, fn) => Promise.all(rows.map((i) => pool.run((rd) => fn(i, rd))));
-  const missing = () => cands.map((c, i) => i).filter((i) => !out[i].cs);
-  if (cols.kolli) {
-    prog(0);
-    await pairs(missing(), async (i, rd) => { const v = await readCell(cols.kolli, i, rd); if (v) out[i] = { c: v, cs: "kolli" }; });
+  if (kolliCol && missing().length) {
+    prog(0.2);
+    await pairs(missing(), async (i, rd) => { const v = await readCell(kolliCol, i, rd); if (v) out[i] = { c: v, cs: "kolli" }; });
     // again with the correction learned from the cells that were found, then with a taller look
-    if (missing().length && found.length) await pairs(missing(), async (i, rd) => { const v = await readCell(cols.kolli, i, rd); if (v) out[i] = { c: v, cs: "kolli" }; });
-    if (missing().length) await pairs(missing(), async (i, rd) => { const v = await readCell(cols.kolli, i, rd, true); if (v) out[i] = { c: v, cs: "kolli" }; });
+    if (missing().length && found.length) await pairs(missing(), async (i, rd) => { const v = await readCell(kolliCol, i, rd); if (v) out[i] = { c: v, cs: "kolli" }; });
+    if (missing().length) await pairs(missing(), async (i, rd) => { const v = await readCell(kolliCol, i, rd, true); if (v) out[i] = { c: v, cs: "kolli" }; });
   }
+  if (missing().length && !headingsRead && kolliCol) await findHeadings(); // Kolli empty on some rows: Paller
   if (cols.paller && missing().length) {
     prog(0.3);
     await pairs(missing(), async (i, rd) => { const v = await readCell(cols.paller, i, rd); if (v) out[i] = { c: v, cs: "paller" }; });
@@ -799,7 +869,7 @@ async function readCounts(page, cands, lines, recog, prog, pool) {
     else if (r.paller) out[i] = { c: r.paller, cs: "paller" };
   }
   if (pageCanvas) { pageCanvas.width = pageCanvas.height = 0; }
-  out.found = out.some((x) => x.cs) ? (cols.kolli || cols.paller ? "columns" : "rows") : "";
+  out.found = out.some((x) => x.cs) ? (underlined ? "underline" : kolliCol || cols.paller ? "columns" : "rows") : "";
   return out;
 }
 
@@ -969,7 +1039,7 @@ async function readPage(file, onProg) {
   // with a correct check digit, or two independent reads agree on the last 7 digits.
   // How many labels to expect per number: the Kolli column, or Paller when Kolli is empty.
   mark("counts");
-  const counts = await readCounts(page, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"), pool);
+  const counts = await readCounts(page, bin, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"), pool);
   lap("kolli");
   mark("fix");
   const meta = { w: imgW, h: imgH, counts: counts.found || "" };
@@ -1100,7 +1170,7 @@ async function processPage(p, file, gen) {
     p.times = m.times || "";
     p.secs = ((Date.now() - t0) / 1000).toFixed(1);
     if (res.length && !m.counts) {
-      p.warn = "Kolli column not found on this photo, so every count is set to 1 (tap a count to change it). " +
+      p.warn = "Kolli numbers (bold, underlined) not found on this photo, so every count is set to 1 (tap a count to change it). " +
         "Hold the phone upright and photograph the page sideways, so the whole page with the Kolli column fills the picture.";
     } else p.warn = "";
     beep(660, 0.07); vibe(40);

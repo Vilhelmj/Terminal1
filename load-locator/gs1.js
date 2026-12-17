@@ -402,8 +402,67 @@
     return { kolli: ints[0], paller: ints[1] >= 1 && ints[1] <= 999 ? ints[1] : null, anchor: true };
   }
 
+  /**
+   * The bars under the Kolli numbers: those numbers are printed bold with a line under them.
+   * Finds thin horizontal bars 0.45–4.5 text heights long (h = text height in px) with a
+   * clear gap above them, then digits above the gap. A letter's foot (L, E, 2) is joined to
+   * the letter, so it has no gap. `bin`: W×H pixels, 0 = ink; only columns x0..x1 and rows
+   * y0..y1 are searched. Returns [{ x0, x1, y0, y1 }].
+   */
+  function findUnderlines(bin, W, H, h, x0, x1, y0, y1) {
+    x0 = Math.max(0, Math.round(x0 || 0)); x1 = Math.min(W, Math.round(x1 == null ? W : x1));
+    const ya = Math.max(0, Math.round(y0 || 0)), yz = Math.min(H, Math.round(y1 == null ? H : y1));
+    const minLen = Math.max(6, Math.round(0.45 * h)), maxLen = Math.round(4.5 * h);
+    const maxT = Math.max(3, Math.round(0.34 * h)), up = Math.round(1.1 * h);
+    const ink = (x, y) => y >= 0 && y < H && !bin[y * W + x];
+    const segs = [];
+    const close = (s) => {
+      const len = s.b - s.a + 1, t = s.y1 - s.y0 + 1;
+      if (len < minLen || t > maxT + 2 || len < 2.5 * t) return;
+      // column by column (works for a slightly slanted bar too): the bar stands alone there
+      // (not the foot of a letter), has paper under it, and digits close above it
+      let thin = 0, below = 0, cover = 0, n = 0;
+      const dist = [];
+      for (let x = s.a; x <= s.b; x++) {
+        let yb = s.y0; while (yb <= s.y1 && !ink(x, yb)) yb++;
+        if (yb > s.y1) continue;
+        n++;
+        let top = yb, bot = yb;
+        while (ink(x, top - 1) && bot - top <= maxT) top--;
+        while (ink(x, bot + 1) && bot - top <= maxT) bot++;
+        if (bot - top + 1 <= maxT) thin++;
+        if (!ink(x, bot + 1)) below++;
+        for (let y = top - 1; y >= top - up && y >= 0; y--) if (ink(x, y)) { cover++; dist.push(top - y); break; }
+      }
+      if (n < 0.8 * len || thin < 0.9 * n || below < 0.6 * n || cover < 0.3 * n) return;
+      dist.sort((p, q) => p - q);
+      if (dist[dist.length >> 2] > Math.max(3, 0.3 * h)) return; // the digits sit just above the bar
+      segs.push({ x0: s.a, x1: s.b, y0: s.y0, y1: s.y1 });
+    };
+    let open = [];
+    for (let y = ya; y < yz; y++) {
+      const o = y * W, next = [];
+      for (let x = x0; x < x1;) {
+        if (bin[o + x]) { x++; continue; }
+        const a = x; while (x < x1 && !bin[o + x]) x++;
+        const len = x - a;
+        if (len < 0.6 * minLen || len > maxLen) continue;
+        const b = x - 1;
+        // the same bar one row down: overlapping (a slanted bar steps sideways a little)
+        const q = open.find((r) => !r.hit && Math.min(b, r.b) - Math.max(a, r.a) + 1 >= 0.5 * Math.min(b - a + 1, r.b - r.a + 1));
+        if (q) { q.hit = true; q.a = Math.min(q.a, a); q.b = Math.max(q.b, b); q.y1 = y; next.push(q); }
+        else next.push({ a, b, y0: y, y1: y, hit: true });
+      }
+      for (const r of open) if (!r.hit) close(r);
+      for (const r of next) r.hit = false;
+      open = next;
+    }
+    for (const r of open) close(r);
+    return segs;
+  }
+
   const api = { TAIL, checkDigit, isValidNumber, kindOf, keyOf, isUsable, sameShipment, parseScan, lookup, displayNumber,
-    digitToken, candidatesFromLines, orderAbove, orderWordAbove, looksLike, slopeXY, columnValues, countsFromRow, cleanCell, need, got, complete, addScan, undoScan };
+    digitToken, candidatesFromLines, orderAbove, orderWordAbove, looksLike, slopeXY, columnValues, countsFromRow, cleanCell, findUnderlines, need, got, complete, addScan, undoScan };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.GS1 = api;
 })(typeof self !== "undefined" ? self : this);
