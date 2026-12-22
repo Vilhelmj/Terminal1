@@ -4,7 +4,7 @@
  * vendor/ + icons/: pinned files, served from cache first.
  * Bump VERSION whenever any file in PRECACHE changes.
  */
-const VERSION = "loadlocator-v1.6.0";
+const VERSION = "loadlocator-v1.6.1";
 const PRECACHE = [
   "./", "index.html", "app.js", "app.css", "gs1.js", "manifest.webmanifest",
   "icons/icon-192.png", "icons/icon-512.png",
@@ -14,10 +14,21 @@ const PRECACHE = [
   "vendor/zxing/zxing-browser.min.js",
 ];
 
+const CURRENT = VERSION.replace(/^.*-v/, "");
+const versionIn = (html) => (html.match(/app\.js\?v=([\w.-]+)/) || [])[1];
+async function install() {
+  const c = await caches.open(VERSION);
+  await Promise.all(PRECACHE.map(async (u) => {
+    // For 10 minutes after an update, GitHub's servers and the browser may still hand out the
+    // old file. "?v=" and cache: "reload" get past both.
+    const res = await fetch(/^(vendor|icons)\//.test(u) ? u : `${u}?v=${CURRENT}`, { cache: "reload" });
+    if (!res.ok) throw new Error(u + ": HTTP " + res.status);
+    if (u === "index.html" && versionIn(await res.clone().text()) !== CURRENT) throw new Error("old page"); // try again later
+    await c.put(u, res);
+  }));
+}
 self.addEventListener("install", (e) => {
-  // cache: "reload" skips the browser's 10-minute copy so the new version is cached, not an old one
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(PRECACHE.map((u) => new Request(u, { cache: "reload" }))))
-    .then(() => self.skipWaiting()));
+  e.waitUntil(install().then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", (e) => {
   e.waitUntil(caches.keys()
@@ -31,18 +42,18 @@ function cacheFirst(req) {
     return res;
   }));
 }
-const CURRENT = VERSION.replace(/^.*-v/, "");
 const APP_FILES = ["app.js", "app.css", "gs1.js"];
 const cached = (name) => caches.open(VERSION).then((c) => c.match(name));
 
 /** The newest page from GitHub, handed over only once the app files of its version are here too. */
 async function newestPage() {
-  // "no-cache": always check for a newer file (a quick "not modified" when unchanged),
+  // a different address each time: always the newest file, never one GitHub kept for 10 minutes,
   // so an update shows the first time the app is opened with internet
-  const res = await fetch("index.html", { cache: "no-cache" });
+  const res = await fetch("index.html?t=" + Date.now(), { cache: "no-store" });
   if (!res.ok) throw new Error("HTTP " + res.status);
-  const v = ((await res.clone().text()).match(/app\.js\?v=([\w.-]+)/) || [])[1];
+  const v = versionIn(await res.clone().text());
   if (!v) throw new Error("not the app"); // e.g. the sign-in page of a wifi network
+  if (v.localeCompare(CURRENT, "en", { numeric: true }) < 0) throw new Error("older than the copy here");
   if (v !== CURRENT) {
     const c = await caches.open(VERSION);
     await c.addAll(APP_FILES.map((f) => new Request(`${f}?v=${v}`, { cache: "no-cache" })));

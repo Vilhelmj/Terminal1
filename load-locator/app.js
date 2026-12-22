@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.6.0"; // keep in step with sw.js VERSION and the ?v= in index.html
+const APP_VERSION = "1.6.1"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -1358,8 +1358,9 @@ function busy() { return draft.pages.some((p) => p.status === "reading" || p.sta
 function renderDraft() {
   storeDraft();
   renderPages();
-  $("draftNote").hidden = !draft.oldPages && !draft.unread;
-  $("draftNote").textContent = "The app was closed before these numbers were saved to a location; they were kept." +
+  const note = $("draftNote") || el("p"); // missing when an update meets the page of version 1.5.0
+  note.hidden = !draft.oldPages && !draft.unread;
+  note.textContent = "The app was closed before these numbers were saved to a location; they were kept." +
     (draft.unread ? ` ${draft.unread} photo${draft.unread === 1 ? " was" : "s were"} not read yet: take ${draft.unread === 1 ? "it" : "them"} again.` : "");
   const ol = $("draft"), was = document.activeElement; // the correction being typed right now
   const typing = was && ol.contains(was) && was.dataset.item ? { id: was.dataset.item, a: was.selectionStart, b: was.selectionEnd } : null;
