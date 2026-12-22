@@ -77,6 +77,14 @@ phone, open it in Chrome and use *Add to Home screen*.
 | `vendor/zxing/` | [@zxing/browser](https://github.com/zxing-js/browser) 0.2.0 (MIT), camera barcode fallback when the phone has no built-in barcode detector |
 | `tests/gs1.test.js` | `node tests/gs1.test.js` |
 
+**What is kept on the phone:** the saved lists, and the numbers read from photos that have no
+location yet (so nothing is lost if Android closes the app while the camera is open). Photos
+are not kept.
+
+**Offline and updates (`sw.js`):** the page and its script files are always from the same
+version. If GitHub is slow, down or answers with an error, the copy on the phone is used.
+The unit tests check that the version number is the same in the three places below.
+
 **Updating:** when you change the app, raise the version number in three places:
 `APP_VERSION` in `app.js`, `VERSION` in `sw.js`, and the `?v=` in `index.html`. Phones load
 the new version the next time the app is opened with internet. The version number is

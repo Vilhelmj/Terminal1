@@ -103,7 +103,7 @@ button.icon.active{background:var(--warn); color:#211}
 .pages{list-style:none; margin:14px 0 0; padding:0; display:flex; flex-direction:column; gap:8px}
 .pages li{display:flex; gap:12px; align-items:center; background:var(--panel); border:1px solid var(--line);
   border-radius:12px; padding:8px}
-.pages img{width:54px; height:72px; object-fit:cover; border-radius:6px; background:#000; flex:0 0 auto}
+.pages .p-img{width:54px; height:72px; object-fit:cover; border-radius:6px; background:#000; flex:0 0 auto}
 .pages .p-main{flex:1; min-width:0}
 .pages .p-title{font-weight:600; font-size:14px}
 .pages .p-status{font-size:13px; color:var(--muted)}
@@ -230,3 +230,4 @@ dialog h2{margin:0 0 4px; font-size:19px}
 .pages .p-warn{font-size:12px; color:#f5c97a; margin-top:4px}
 .linkish{background:transparent; border:none; color:var(--accent2); padding:4px 0 0; font-size:13px; text-decoration:underline}
 .pages .p-size{font-size:11px; color:var(--muted)}
+.note{font-size:13px; color:#f5c97a; border:1px solid #6b4a12; background:#21190b; border-radius:10px; padding:8px 12px; margin:12px 0 0}

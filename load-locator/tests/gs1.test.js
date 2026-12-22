@@ -212,4 +212,34 @@ t("column tilt ignores one number read with a stray character in front", () => {
   assert.ok(Math.abs(G.slopeXY(pts) - 0.02) < 1e-9);
 });
 
+t("storable: a full number with a wrong check digit keeps only its trusted last 7 digits", () => {
+  assert.strictEqual(G.storable("70703078010285116"), "70703078010285116");
+  assert.strictEqual(G.storable("70703078010285117"), "0285117");
+  assert.strictEqual(G.storable("0285117"), "0285117");
+  assert.strictEqual(G.storable("12"), "");
+});
+t("a finished label scanned again is not a second label when its pallet ID was missed before", () => {
+  const it = { n: "70703078010285116", c: 1 };
+  assert.strictEqual(G.addScan(it, "", 1), "added");
+  assert.strictEqual(G.addScan(it, "370703070000000011", 2), "full");
+  assert.strictEqual(G.got(it), 1);
+  assert.strictEqual(G.addScan(it, "370703070000000011", 3), "dup");
+  assert.strictEqual(G.addScan(it, "370703070000000028", 4), "added"); // really another label
+});
+t("mergeInto: a page photographed again keeps scans, hand-made counts and the full number", () => {
+  const old = { n: "70703078010285116", o: "2174418", c: 11, cs: "manual", sc: [{ t: 5, id: "370703070000000011" }, { t: 6, id: "" }] };
+  const it = { n: "0285116", o: "", c: 1, cs: "" };
+  G.mergeInto(it, old);
+  assert.deepStrictEqual([it.n, it.o, it.c, it.cs, it.sc.length, it.s], ["70703078010285116", "2174418", 11, "manual", 2, undefined]);
+  const done = { n: "0285116", c: 1, cs: "kolli" };
+  G.mergeInto(done, { n: "0285116", c: 1, cs: "kolli", s: 9 });
+  assert.strictEqual(G.complete(done) && done.s, 9);
+});
+t("the version is the same in app.js, sw.js and index.html (the service worker relies on it)", () => {
+  const fs = require("fs"), path = require("path"), read = (f) => fs.readFileSync(path.join(__dirname, "..", f), "utf8");
+  const v = read("app.js").match(/APP_VERSION = "([^"]+)"/)[1];
+  assert.strictEqual(read("sw.js").match(/VERSION = "loadlocator-v([^"]+)"/)[1], v);
+  assert.deepStrictEqual(read("index.html").match(/\?v=[\w.]+/g), ["?v=" + v, "?v=" + v, "?v=" + v]);
+});
+
 console.log(`\n${n} tests passed`);

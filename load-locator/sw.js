@@ -1,9 +1,10 @@
 /* Service worker: keeps the app (and its text reader) usable without internet.
- * App files: network first (so updates show up), cached copy when offline.
+ * The page: network first (so updates show up), the cached copy when offline, slow or in error.
+ * Its app files (?v=…): always the same version as the page, never a mix of two versions.
  * vendor/ + icons/: pinned files, served from cache first.
  * Bump VERSION whenever any file in PRECACHE changes.
  */
-const VERSION = "loadlocator-v1.5.0";
+const VERSION = "loadlocator-v1.6.0";
 const PRECACHE = [
   "./", "index.html", "app.js", "app.css", "gs1.js", "manifest.webmanifest",
   "icons/icon-192.png", "icons/icon-512.png",
@@ -30,23 +31,44 @@ function cacheFirst(req) {
     return res;
   }));
 }
-function networkFirst(req) {
-  // "no-cache": always check with GitHub for a newer file (a quick "not modified" when unchanged),
+const CURRENT = VERSION.replace(/^.*-v/, "");
+const APP_FILES = ["app.js", "app.css", "gs1.js"];
+const cached = (name) => caches.open(VERSION).then((c) => c.match(name));
+
+/** The newest page from GitHub, handed over only once the app files of its version are here too. */
+async function newestPage() {
+  // "no-cache": always check for a newer file (a quick "not modified" when unchanged),
   // so an update shows the first time the app is opened with internet
-  const net = fetch(new Request(req, { cache: "no-cache" })).then((res) => {
-    if (res.ok) { const copy = res.clone(); caches.open(VERSION).then((c) => c.put(req, copy)); }
-    return res;
-  });
-  const timeout = new Promise((resolve) => setTimeout(resolve, 4000));
-  return Promise.race([net, timeout.then(() => undefined)])
-    .then((res) => res || caches.match(req, { ignoreSearch: true }).then((hit) => hit || net))
-    .catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => hit || caches.match("index.html")));
+  const res = await fetch("index.html", { cache: "no-cache" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const v = ((await res.clone().text()).match(/app\.js\?v=([\w.-]+)/) || [])[1];
+  if (!v) throw new Error("not the app"); // e.g. the sign-in page of a wifi network
+  if (v !== CURRENT) {
+    const c = await caches.open(VERSION);
+    await c.addAll(APP_FILES.map((f) => new Request(`${f}?v=${v}`, { cache: "no-cache" })));
+  }
+  return res;
+}
+function page(e) {
+  const net = newestPage();
+  e.waitUntil(net.catch(() => {}));
+  const slow = new Promise((resolve) => setTimeout(resolve, 4000));
+  return Promise.race([net, slow]).catch(() => null)
+    .then((res) => res || cached("index.html").then((hit) => hit || net))
+    .catch(() => fetch(e.request)); // never cached and no usable answer: show what the server says
+}
+function appFile(req, url) {
+  const v = url.searchParams.get("v"), name = url.pathname.split("/").pop();
+  // the installed version's files are stored without ?v=, a newer version's with it
+  return (v && v !== CURRENT ? cached(req) : cached(name)).then((hit) => hit || fetch(req));
 }
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  const here = new URL("./", self.location).pathname, name = url.pathname.startsWith(here) ? url.pathname.slice(here.length) : null;
   if (url.pathname.includes("/vendor/") || url.pathname.includes("/icons/")) e.respondWith(cacheFirst(req));
-  else e.respondWith(networkFirst(req));
+  else if (name === "" || name === "index.html") e.respondWith(page(e));
+  else if (APP_FILES.includes(name) || name === "manifest.webmanifest") e.respondWith(appFile(req, url));
 });

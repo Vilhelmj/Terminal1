@@ -38,6 +38,12 @@
   function keyOf(n) { return String(n).slice(-TAIL); }
   /** A stored number: a full valid 17/18-digit number, or a partial read of 7–16 digits. */
   function isUsable(n) { return isValidNumber(n) || /^\d{7,16}$/.test(String(n)); }
+  /** The form to store a read in: the number itself when usable, only its trusted last 7
+   *  digits when it is a full-length number whose check digit is wrong, "" if no use. */
+  function storable(n) {
+    n = String(n);
+    return isUsable(n) ? n : /^\d{17,}$/.test(n) ? keyOf(n) : "";
+  }
   /** Two stored/scanned numbers refer to the same shipment (same last 7 digits, and no
    *  proof they differ: if both are complete numbers they must be equal). */
   function sameShipment(a, b) {
@@ -235,7 +241,8 @@
     }
   }
 
-  /** Like orderAbove, but returns the word itself ({text, bbox}) or null. */
+  /** The order number ("Oppdrag", 6–8 digits) printed just above a consignment number in the
+   *  same column: the word itself ({text, bbox}) or null. */
   function orderWordAbove(cand, lines) {
     const b = cand.bbox, h = Math.max(1, b.y1 - b.y0);
     let best = null, bestDy = Infinity;
@@ -265,23 +272,10 @@
       t.length >= heading.length - 1 && t.length <= heading.length + 1 && editDistance(t, heading) <= 1);
   }
 
-  /**
-   * Order number ("Oppdrag", 6–8 digits) printed just above a consignment number
-   * in the same column. Returns the string or "".
-   */
+  /** The order number printed just above a consignment number, or "". */
   function orderAbove(cand, lines) {
-    const b = cand.bbox, h = Math.max(1, b.y1 - b.y0);
-    let best = null, bestDy = Infinity;
-    for (const line of lines) for (const w of line.words || []) {
-      const t = String(w.text).replace(/[^0-9]/g, "");
-      if (!/^\d{6,9}$/.test(t) || t.length !== String(w.text).replace(/[^0-9A-Za-z]/g, "").length) continue;
-      const wb = w.bbox;
-      const dy = b.y0 - wb.y1;                      // gap above the number
-      if (dy < -0.4 * h || dy > 1.5 * h) continue;  // must be the line directly above
-      if (wb.x1 < b.x0 || wb.x0 > b.x1) continue;    // must overlap horizontally
-      if (dy < bestDy) { bestDy = dy; best = t.length > 7 ? t.slice(-7) : t; }
-    }
-    return best || "";
+    const w = orderWordAbove(cand, lines);
+    return w ? String(w.text).replace(/[^0-9]/g, "").slice(-7) : "";
   }
 
   /* ------------------------------------------------------------------ */
@@ -293,8 +287,7 @@
     s = s.replace(/[Il|]/g, "1").replace(/[Oo]/g, "0").replace(/S/g, "5");
     return s;
   }
-  const mid = (b) => [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2];
-  /** Least-squares slope dx/dy through points [y, x] (0 when it can't be estimated). */
+  /** Robust slope dx/dy through points [y, x] (0 when it can't be estimated). */
   function slopeXY(pts) {
     if (pts.length < 3) return 0;
     // the median of the slopes between every two points (Theil–Sen): one number read with a
@@ -308,50 +301,6 @@
     sl.sort((a, b) => a - b);
     const m = sl.length >> 1, s = sl.length % 2 ? sl[m] : (sl[m - 1] + sl[m]) / 2;
     return Math.abs(s) < 0.2 ? s : 0; // more than ~11° of tilt: don't trust it
-  }
-
-  /**
-   * For each candidate row (a long number with its bbox), read the small whole number
-   * printed in the column whose header matches `headerRe` (e.g. /^kolli$/i).
-   * The column follows the page's tilt, estimated from the left edges of the long
-   * numbers. Returns an array (same order as cands) of integers or null.
-   * `neighbourRes` are headers of the columns next to it; they narrow the search.
-   */
-  function columnValues(lines, headerRe, cands, neighbourRes) {
-    if (!cands.length) return [];
-    const words = [];
-    for (const l of lines) for (const w of l.words || []) words.push(w);
-    const top = Math.min(...cands.map((c) => c.bbox.y0));
-    const heads = words.filter((w) => headerRe.test(String(w.text).replace(/[^A-Za-zÆØÅæøå.]/g, "")) && w.bbox.y1 <= top + 5);
-    if (!heads.length) return cands.map(() => null);
-    const H = heads.sort((a, b) => b.bbox.y1 - a.bbox.y1)[0];   // the header just above the rows
-    const [hx, hy] = mid(H.bbox), hw = H.bbox.x1 - H.bbox.x0, hh = H.bbox.y1 - H.bbox.y0;
-    const s = slopeXY(cands.map((c) => [mid(c.bbox)[1], c.bbox.x0])); // page tilt, dx/dy
-    let tol = Math.max(0.9 * hw, 2 * hh);
-    for (const w of words) {
-      if (w === H || !(neighbourRes || []).some((r) => r.test(String(w.text).replace(/[^A-Za-zÆØÅæøå.]/g, "")))) continue;
-      const [wx, wy] = mid(w.bbox);
-      if (Math.abs(wy - hy) < 3 * hh && Math.abs(wx - hx) > 0.3 * hw) tol = Math.min(tol, 0.5 * Math.abs(wx - hx));
-    }
-    return cands.map((c) => {
-      const h = Math.max(1, c.bbox.y1 - c.bbox.y0), [ncx, ncy] = mid(c.bbox);
-      const ex = hx + s * (ncy - hy);                 // where the column is at this row's height
-      let best = null, bestScore = Infinity;
-      for (const w of words) {
-        const t = cleanCell(w.text);
-        if (!/^\d{1,3}$/.test(t)) continue;
-        const [wx, wy] = mid(w.bbox);
-        const dx = wx - ex;
-        if (Math.abs(dx) > tol) continue;
-        const yRow = ncy - s * (wx - ncx);            // the number's line carried across the row
-        const dy = wy - yRow;                         // <0: above (the row's first line)
-        if (dy < -2.1 * h || dy > 0.7 * h) continue;
-        const score = Math.abs(dx) / tol + Math.abs(dy + 0.7 * h) / h * 0.3;
-        if (score < bestScore) { bestScore = score; best = t; }
-      }
-      const v = best == null ? null : parseInt(best, 10);
-      return v >= 1 && v <= 999 ? v : null;
-    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -369,10 +318,27 @@
     if (!Array.isArray(it.sc)) it.sc = it.s ? Array.from({ length: need(it) }, () => ({ t: it.s, id: "" })) : [];
     if (id && it.sc.some((x) => x.id === id)) return "dup";
     // already complete and this label can't be told apart from the counted ones: don't count again
-    if (complete(it) && !id) return "full";
+    if (complete(it)) {
+      const blank = it.sc.find((x) => !x.id);
+      if (blank && id) blank.id = id; // most likely that label, whose pallet ID wasn't read then
+      if (blank || !id) return "full";
+    }
     it.sc.push({ t: now, id: id || "" });
     if (complete(it) && !it.s) it.s = now;
     return "added";
+  }
+  /** Move the scans (and a better known count or number) of an older entry for the same
+   *  shipment into the new entry `it`. */
+  function mergeInto(it, old) {
+    if (!isValidNumber(it.n) && isValidNumber(old.n)) it.n = old.n;
+    if (!it.o && old.o) it.o = old.o;
+    // a count corrected by hand beats one read from the photo; any count beats none
+    if (old.cs && (!it.cs || (old.cs === "manual" && it.cs !== "manual"))) { it.c = old.c; it.cs = old.cs; }
+    const before = Array.isArray(old.sc) ? old.sc : old.s ? Array.from({ length: need(old) }, () => ({ t: old.s, id: "" })) : [];
+    if (!before.length) return;
+    const have = it.sc || [];
+    it.sc = have.concat(before.filter((r) => !r.id || !have.some((x) => x.id === r.id)));
+    if (complete(it)) it.s = old.s || it.sc[it.sc.length - 1].t; else delete it.s;
   }
   function undoScan(it) {
     if (!Array.isArray(it.sc)) it.sc = it.s ? Array.from({ length: need(it) }, () => ({ t: it.s, id: "" })) : [];
@@ -461,8 +427,8 @@
     return segs;
   }
 
-  const api = { TAIL, checkDigit, isValidNumber, kindOf, keyOf, isUsable, sameShipment, parseScan, lookup, displayNumber,
-    digitToken, candidatesFromLines, orderAbove, orderWordAbove, looksLike, slopeXY, columnValues, countsFromRow, cleanCell, findUnderlines, need, got, complete, addScan, undoScan };
+  const api = { TAIL, checkDigit, isValidNumber, kindOf, keyOf, isUsable, storable, sameShipment, parseScan, lookup, displayNumber,
+    digitToken, candidatesFromLines, orderAbove, orderWordAbove, looksLike, slopeXY, countsFromRow, cleanCell, findUnderlines, need, got, complete, addScan, mergeInto, undoScan };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.GS1 = api;
 })(typeof self !== "undefined" ? self : this);

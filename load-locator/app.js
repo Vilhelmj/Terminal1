@@ -3,7 +3,7 @@
  * Everything is stored on this phone (localStorage); nothing is sent anywhere.
  */
 "use strict";
-const APP_VERSION = "1.5.0"; // keep in step with sw.js VERSION and the ?v= in index.html
+const APP_VERSION = "1.6.0"; // keep in step with sw.js VERSION and the ?v= in index.html
 const G = window.GS1;
 const $ = (id) => document.getElementById(id);
 
@@ -60,10 +60,11 @@ function flash(bad) {
 //        lists: [{ id, loc, t, pages, items: [{ n, o }] }] }
 const STORE_KEY = "loadlocator.v1";
 function cleanStr(s, max) { return String(s == null ? "" : s).replace(/[\x00-\x1F]/g, "").trim().slice(0, max); }
+let lastRaw = null; // the stored text this copy of the app last read or wrote
 function loadDb() {
   let raw = null;
   try {
-    raw = localStorage.getItem(STORE_KEY);
+    raw = lastRaw = localStorage.getItem(STORE_KEY);
     if (!raw) return { locations: [], lists: [] };
     const d = JSON.parse(raw);
     const locations = Array.isArray(d.locations) ? d.locations.map((x) => cleanStr(x, 40)).filter(Boolean) : [];
@@ -71,7 +72,8 @@ function loadDb() {
     for (const L of Array.isArray(d.lists) ? d.lists : []) {
       if (!L || typeof L !== "object") continue;
       const items = (Array.isArray(L.items) ? L.items : [])
-        .filter((it) => it && typeof it.n === "string" && G.isUsable(it.n)) // never let corrupt entries back in
+        .map((it) => it && typeof it.n === "string" ? { ...it, n: G.storable(it.n) } : null)
+        .filter((it) => it && it.n) // never let corrupt entries back in
         .map((it) => {
           const x = { n: it.n, o: /^\d{1,10}$/.test(it.o || "") ? it.o : "" };
           const c = Number(it.c);
@@ -122,7 +124,7 @@ function showNum(n) { return G.isValidNumber(n) ? n : "…" + G.keyOf(n); }
 function unit(it, n) { return it.cs === "paller" ? (n === 1 ? "pallet" : "pallets") : "kolli"; }
 function countText(it) { return `${G.got(it)}/${G.need(it)} ${unit(it, G.need(it))}`; }
 function persist() {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); return true; }
+  try { const raw = JSON.stringify(db); localStorage.setItem(STORE_KEY, raw); lastRaw = raw; return true; }
   catch (e) { toast("Could not save on this phone (storage full or blocked)!", "err", 5000); return false; }
 }
 function touchLocation(loc) {
@@ -132,6 +134,20 @@ function touchLocation(loc) {
   return name;
 }
 rebuildIndex();
+/** The app can be open twice (home-screen app and browser tab), sharing one storage: take
+ *  over what the other copy saved, so this one doesn't write its older data back. */
+function syncDb() {
+  let raw = lastRaw;
+  try { raw = localStorage.getItem(STORE_KEY); } catch (e) {}
+  if (raw === lastRaw) return;
+  db = loadDb(); rebuildIndex();
+  for (const l of inView) l.count = null; // they point into the old data
+  if ($("itemDialog").open) $("itemDialog").close();
+  if (currentTab === "saved") renderSaved();
+  if (currentTab === "todo") renderTodo();
+}
+window.addEventListener("storage", (e) => { if (e.key === STORE_KEY || e.key === null) syncDb(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) syncDb(); });
 
 /* ================================ tabs ================================ */
 let currentTab = "scan";
@@ -142,7 +158,7 @@ function showTab(name) {
     $("tabbtn-" + t).classList.toggle("active", t === name);
     $("tabbtn-" + t).setAttribute("aria-selected", t === name ? "true" : "false");
   }
-  if (name !== "scan" && scanning) stopCamera();
+  if (name !== "scan" && (scanning || starting)) stopCamera();
   if (name === "saved") renderSaved();
   if (name === "todo") renderTodo();
   if (name === "add") { renderDraft(); warmOcr(); }
@@ -163,26 +179,26 @@ function setResult(kind, label, loc, info, count) {
   $("rInfo").textContent = info;
 }
 function kindName(n) { return n.length === 18 ? "SSCC" : n.length === 17 ? "Consignment" : "Number"; }
-// The last counted label, so its pallet ID (SSCC) can be attached when the camera reads
-// it a moment later (the phone may read the label's two barcodes in different frames).
-let lastCount = null;
+/** Show where a number is and count the label. Returns what was counted (rec = the new scan
+ *  record, null if nothing was added) so its pallet ID (SSCC) can be attached when the camera
+ *  reads it a moment later (a label's two barcodes may be read in different frames). */
 function showFound(hit, id) {
   const es = hit.entries.slice().sort((a, b) => b.t - a.t);
   const locs = [...new Set(es.map((e) => e.loc))];
   if (locs.length > 1) {
     // two different saved numbers end in the same 7 digits (rare): show both, don't guess
-    lastCount = null;
     setResult("found", locs.length + " possible locations", locs.join(" / "),
       "Saved numbers ending in " + G.keyOf(hit.number) + ":\n" + es.map((e) => showNum(e.n) + " → " + e.loc).join("\n") +
       "\nNot counted — count the right one in “Not scanned”.");
     addRecent(locs.join(" / "), showNum(hit.number));
-    return;
+    return null;
   }
   const e = es[0], it = e.item;
   const res = G.addScan(it, id || "");
-  if (res === "added") { persist(); rebuildIndex(); }
-  lastCount = { hit, e, it, rec: res === "added" ? it.sc[it.sc.length - 1] : null, t: Date.now() };
+  if (res === "added") rebuildIndex();
+  if (res === "added" || id) persist(); // a full number may have learned its label's pallet ID
   renderFound(hit, e, res);
+  return { hit, e, it, rec: res === "added" ? it.sc[it.sc.length - 1] : null };
 }
 function renderFound(hit, e, res) {
   const it = e.item, n = G.need(it), k = G.got(it), u = unit(it, n), pr = locProgress(e.loc);
@@ -202,8 +218,8 @@ function renderFound(hit, e, res) {
   addRecent(e.loc, showNum(hit.number) + (n > 1 ? `  ${k}/${n}` : ""));
 }
 /** The camera read a label's pallet ID right after counting its consignment barcode. */
-function attachSscc(id) {
-  const lc = lastCount;
+function attachSscc(label, id) {
+  const lc = label.count;
   if (!lc || !lc.rec || lc.rec.id || !lc.it.sc) return;
   if (lc.it.sc.some((x) => x !== lc.rec && x.id === id)) {
     // this exact label was counted before: take the extra count back
@@ -233,69 +249,97 @@ function addRecent(loc, num) {
 }
 
 // Decide what to show for the barcodes seen in one camera frame (or one typed value).
-// The label in front of the camera: { key (last 7 digits of its consignment number),
-// sscc (its pallet ID, once read), t (last time either of its barcodes was seen) }.
+// The labels in front of the camera, newest last: { key (last 7 digits of the consignment
+// number), sscc (its pallet ID, once read), t0 and t (first and last time it was seen),
+// count (what showFound counted for it) }.
 // Several kolli of one shipment share the consignment number but each has its own
 // pallet ID, so a different pallet ID means a new label to count.
-let lastLabel = null, recentSscc = null, lastNF = null, lastFoundAt = 0, pendingNF = null;
+let inView = [], recentSscc = null, lastFoundAt = 0, pendingNF = null;
+const nfSeen = new Map(); // numbers just reported as not found -> last time seen
 const IN_VIEW_MS = 1500;
 function handleRaws(raws, fromCamera) {
   let cands = [];
   for (const r of raws) cands = cands.concat(G.parseScan(r));
   if (!cands.length) return false;
   const now = Date.now();
-  const frameSscc = fromCamera ? (cands.find((c) => c.type === "sscc") || {}).value || null : null;
-  const hit = G.lookup(cands.filter((c) => c.type !== "sscc"), index) || G.lookup(cands, index);
-  const inView = lastLabel && now - lastLabel.t < IN_VIEW_MS;
-
-  if (hit) {
-    if (fromCamera) {
-      const key = G.keyOf(hit.number);
-      const id = frameSscc || (hit.candidate.type === "sscc" ? hit.number : null) ||
-        (recentSscc && now - recentSscc.t < IN_VIEW_MS ? recentSscc.id : null);
-      if (inView && lastLabel.key === key && (!id || !lastLabel.sscc || lastLabel.sscc === id)) {
-        // the same label is still in view: stay quiet (and learn its pallet ID if new)
-        lastLabel.t = now;
-        if (id && !lastLabel.sscc) { lastLabel.sscc = id; attachSscc(id); }
-        return true;
-      }
-      if (pendingNF) { clearTimeout(pendingNF); pendingNF = null; }
-      lastFoundAt = now; recentSscc = null;
-      showFound(hit, id);
-      lastLabel = { key, sscc: id, t: now };
-    } else showFound(hit, null);
-    if (lastCount && lastCount.rec) { beep(880, 0.09); vibe(60); flash(false); } else { beep(440, 0.12); vibe(30); }
+  const numbers = cands.filter((c) => c.type !== "sscc");
+  const feedback = (count) => {
+    if (count && count.rec) { beep(880, 0.09); vibe(60); flash(false); } else { beep(440, 0.12); vibe(30); }
+  };
+  if (!fromCamera) {
+    const hit = G.lookup(numbers, index) || G.lookup(cands, index);
+    if (hit) feedback(showFound(hit, null));
+    else { showNotFound(G.displayNumber(cands)); beep(300, 0.18); vibe([40, 50, 40]); flash(true); }
     return true;
   }
 
-  if (frameSscc) {
-    // a pallet ID on its own: part of the label in view, or of the next label
-    if (inView && (!lastLabel.sscc || lastLabel.sscc === frameSscc)) {
-      lastLabel.t = now;
-      if (!lastLabel.sscc) { lastLabel.sscc = frameSscc; attachSscc(frameSscc); }
-      return true;
+  inView = inView.filter((l) => now - l.t < IN_VIEW_MS);
+  for (const [k, t] of nfSeen) if (now - t >= IN_VIEW_MS) nfSeen.delete(k);
+  // everything in this frame that is on a list, one hit per number
+  const hits = [];
+  for (const c of numbers) {
+    const h = G.lookup([c], index);
+    if (h && !hits.some((x) => G.keyOf(x.number) === G.keyOf(h.number))) hits.push(h);
+  }
+  if (!hits.length) { const h = G.lookup(cands, index); if (h) hits.push(h); }
+  const ssccs = [...new Set(cands.filter((c) => c.type === "sscc").map((c) => c.value))];
+
+  // With labels of two shipments in the picture, nobody knows whose pallet ID was read.
+  // (A label not seen again since this one appeared is just the previous one.)
+  const alone = (label) => !inView.some((l) => l.key !== label.key && l.t > label.t0);
+
+  if (hits.length) {
+    for (const hit of hits) {
+      const key = G.keyOf(hit.number), same = inView.filter((l) => l.key === key);
+      for (const l of same) l.t = now;
+      const single = hits.length === 1 && same.every(alone);
+      const ids = !single ? [] : ssccs.length ? ssccs
+        : recentSscc && now - recentSscc.t < IN_VIEW_MS ? [recentSscc.id] : [];
+      const fresh = ids.filter((x) => !same.some((l) => l.sscc === x));
+      if (same.length) {
+        // still the same label: stay quiet (and learn its pallet ID if new)
+        const open = same.find((l) => !l.sscc);
+        if (open && fresh.length) { open.sscc = fresh.shift(); attachSscc(open, open.sscc); }
+        if (!fresh.length) continue;
+      }
+      if (pendingNF) { clearTimeout(pendingNF); pendingNF = null; }
+      lastFoundAt = now; recentSscc = null;
+      for (const id of fresh.length ? fresh : [null]) {
+        const count = showFound(hit, id);
+        inView.push({ key, sscc: id, t0: now, t: now, count });
+        feedback(count);
+      }
     }
-    recentSscc = { id: frameSscc, t: now };
+    return true;
   }
 
-  const shown = G.displayNumber(cands);
-  const key = "N" + shown.value;
-  if (fromCamera) {
-    const same = lastNF && lastNF.key === key && now - lastNF.t < IN_VIEW_MS;
-    lastNF = { key, t: now };
-    if (same) return true;
+  if (ssccs.length && !numbers.length) {
+    // a pallet ID on its own: part of a label in view, or of the next label
+    const id = ssccs[0], known = inView.find((l) => l.sscc === id);
+    if (known) { known.t = now; return true; }
+    const l = inView[inView.length - 1];
+    if (l && !l.sscc && alone(l)) {
+      l.t = now; l.sscc = id; attachSscc(l, id);
+      return true;
+    }
   }
-  const onlySscc = cands.every((c) => c.type === "sscc");
-  const report = () => {
+  if (ssccs.length) recentSscc = { id: ssccs[0], t: now };
+
+  // a plain number (no "401") may be another barcode of the found label still in view
+  if (numbers.length && inView.length && !numbers.some((c) => c.type === "consignment")) return true;
+
+  const shown = G.displayNumber(cands), seen = nfSeen.has(shown.value);
+  nfSeen.set(shown.value, now);
+  if (seen) return true;
+  const report = () => { showNotFound(shown); beep(300, 0.18); vibe([40, 50, 40]); flash(true); };
+  if (numbers.length) { if (pendingNF) { clearTimeout(pendingNF); pendingNF = null; } report(); return true; }
+  // only a pallet ID: a label usually has both barcodes, so give the (401) one a moment to
+  // be read first, and don't report the other barcode of a label that was just found
+  if (!pendingNF) pendingNF = setTimeout(() => {
     pendingNF = null;
-    // the other barcode of a label that was just found: not a separate "not found"
-    if (fromCamera && (Date.now() - lastFoundAt < 3000 || (lastLabel && Date.now() - lastLabel.t < IN_VIEW_MS))) return;
-    showNotFound(shown); beep(300, 0.18); vibe([40, 50, 40]); flash(true);
-  };
-  if (fromCamera && onlySscc) {
-    // a label usually has both barcodes: give the (401) one a moment to be read first
-    if (!pendingNF) pendingNF = setTimeout(report, 700);
-  } else report();
+    if (Date.now() - lastFoundAt < 3000 || inView.some((l) => Date.now() - l.t < IN_VIEW_MS)) return;
+    report();
+  }, 700);
   return true;
 }
 
@@ -312,13 +356,15 @@ $("findForm").addEventListener("submit", (ev) => {
     $("findInput").value = "";
     return;
   }
-  toast("Type at least the last " + G.TAIL + " digits of the number", "warn");
+  toast(d.length > 16 ? "That number has a typing error. Check it, or type just the last " + G.TAIL + " digits"
+    : "Type at least the last " + G.TAIL + " digits of the number", "warn", d.length > 16 ? 4000 : 0);
 });
 
 /* ---------------------------- camera engine ---------------------------- */
 // Ported from Terminal1: the phone's own BarcodeDetector when available,
 // otherwise the bundled ZXing library (same pinned version as Terminal1).
 const video = $("video"), startBtn = $("startBtn"), stopBtn = $("stopBtn"), torchBtn = $("torchBtn");
+let camRun = 0; // goes up at every start and stop: a start that finds it changed was cancelled
 let scanning = false, starting = false, inFlight = false, lastRun = 0, rafId = null, torchProbeTimer = null;
 let nativeDetector = null, zxingReader = null, zxingControls = null, torchOn = false;
 function setStatus(msg, bad) { const s = $("status"); s.textContent = msg; s.classList.toggle("bad", !!bad); }
@@ -347,11 +393,13 @@ async function startCamera() {
     setStatus("The camera needs an https:// page (GitHub Pages). You can still type numbers.", true);
     return;
   }
+  const run = ++camRun;
   starting = true; startBtn.disabled = true; setStatus("Starting camera…");
   try {
-    if (await nativeReady()) { await startNative(); setStatus("Scanning. Point at the (401) consignment barcode."); }
-    else { setStatus("Loading scanner…"); await startZXing(); setStatus("Scanning (ZXing). Point at the (401) consignment barcode."); }
+    if (await nativeReady()) { await startNative(run); setStatus("Scanning. Point at the (401) consignment barcode."); }
+    else { setStatus("Loading scanner…"); await startZXing(run); setStatus("Scanning (ZXing). Point at the (401) consignment barcode."); }
   } catch (err) {
+    if (run !== camRun) return; // stopped while starting (another tab was opened)
     try { if (zxingControls) zxingControls.stop(); } catch (e) {}
     zxingControls = null;
     const lv = video.srcObject;
@@ -374,13 +422,16 @@ async function startCamera() {
     torchBtn.hidden = !(caps && caps.torch);
   }, 700);
 }
-async function startNative() {
+function cancelled() { return Object.assign(new Error("Camera start cancelled"), { name: "AbortError" }); }
+async function startNative(run) {
   nativeDetector = nativeDetector || new window.BarcodeDetector({ formats: ["code_128"] });
   const stream = await navigator.mediaDevices.getUserMedia({
     video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false,
   });
+  if (run !== camRun) { stream.getTracks().forEach((t) => t.stop()); throw cancelled(); }
   video.srcObject = stream;
-  try { await video.play(); } catch (e) { stream.getTracks().forEach((t) => t.stop()); video.srcObject = null; throw e; }
+  try { await video.play(); } catch (e) { stream.getTracks().forEach((t) => t.stop()); if (run === camRun) video.srcObject = null; throw e; }
+  if (run !== camRun) { stream.getTracks().forEach((t) => t.stop()); throw cancelled(); }
   rafId = requestAnimationFrame(nativeLoop);
 }
 async function nativeLoop(ts) {
@@ -395,8 +446,9 @@ async function nativeLoop(ts) {
   } catch (e) { /* transient */ }
   finally { inFlight = false; }
 }
-async function startZXing() {
+async function startZXing(run) {
   const Z = await loadZXing();
+  if (run !== camRun) throw cancelled();
   // @zxing/browser@0.2.0 hint keys are numeric: POSSIBLE_FORMATS = 2, ASSUME_GS1 = 8.
   try {
     const hints = new Map();
@@ -405,9 +457,11 @@ async function startZXing() {
     zxingReader = new Z.BrowserMultiFormatReader(hints);
   } catch (e) { zxingReader = new Z.BrowserMultiFormatReader(); }
   const constraints = { video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false };
-  zxingControls = await zxingReader.decodeFromConstraints(constraints, video, (result) => {
-    if (result) handleRaws([result.getText()], true);
+  const controls = await zxingReader.decodeFromConstraints(constraints, video, (result) => {
+    if (result && run === camRun) handleRaws([result.getText()], true);
   });
+  if (run !== camRun) { try { controls.stop(); } catch (e) {} throw cancelled(); }
+  zxingControls = controls;
 }
 function currentTrack() { const s = video.srcObject; return s && s.getVideoTracks ? s.getVideoTracks()[0] : null; }
 async function toggleTorch() {
@@ -416,6 +470,7 @@ async function toggleTorch() {
   catch (e) { toast("Flashlight not available", "err"); torchBtn.hidden = true; }
 }
 function stopCamera() {
+  camRun++;
   scanning = false; starting = false;
   if (torchProbeTimer) { clearTimeout(torchProbeTimer); torchProbeTimer = null; }
   if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
@@ -433,8 +488,8 @@ function stopCamera() {
 startBtn.onclick = startCamera;
 stopBtn.onclick = stopCamera;
 torchBtn.onclick = toggleTorch;
-document.addEventListener("visibilitychange", () => { if (document.hidden && scanning) stopCamera(); });
-window.addEventListener("pagehide", () => { if (scanning) stopCamera(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden && (scanning || starting)) stopCamera(); });
+window.addEventListener("pagehide", () => { if (scanning || starting) stopCamera(); });
 
 /* ================================ OCR ================================ */
 // Tesseract.js (bundled in vendor/) reads the photo on the phone itself.
@@ -483,6 +538,7 @@ function getPool() {
   const pool = {
     size: readerCount(),
     run: async (fn) => {
+      if (pool.broken) throw new Error("the text reader was restarted");
       const w = free.length ? free.shift() : await new Promise((res) => waiting.push(res));
       try { return await fn(w); } finally { give(w); }
     },
@@ -498,6 +554,27 @@ function getPool() {
   });
   ocrPool = pool;
   return pool;
+}
+/** One read, with a way out: a reader that crashes (phone low on memory) or never answers
+ *  fails this read instead of blocking every photo after it. The readers start afresh then. */
+const READ_LIMIT_MS = 120000;
+async function ocrRead(w, canvas, opts) {
+  let timer = null, onDead = null;
+  const dead = new Promise((_, rej) => {
+    const fail = () => rej(new Error("the text reader stopped. Take the photo again."));
+    timer = setTimeout(fail, window.LL_READ_LIMIT || READ_LIMIT_MS);
+    onDead = fail;
+    if (w.worker) w.worker.addEventListener("error", onDead);
+  });
+  dead.catch(() => { resetOcr(); });
+  try { return (await Promise.race([w.recognize(canvas, opts, { text: true, blocks: true }), dead])).data; }
+  finally { clearTimeout(timer); if (w.worker) w.worker.removeEventListener("error", onDead); }
+}
+function resetOcr() {
+  if (!ocrPool) return;
+  ocrPool.broken = true;
+  for (const p of [ocrWorkerP, ...(ocrExtraP || [])]) if (p) p.then((w) => { if (w) w.terminate(); }).catch(() => {});
+  ocrPool = ocrWorkerP = ocrExtraP = ocrProgress = null;
 }
 /** Start the readers early (on the Add list tab, while the camera is open), so they are
  *  ready by the time the photo comes back. */
@@ -607,7 +684,7 @@ async function probeRotations(pool, img, rots, onProg) {
     const cx0 = Math.round(g.W * 0.2), cy0 = Math.round(g.H * 0.2), cw = Math.round(g.W * 0.6), ch = Math.round(g.H * 0.6);
     const sub = new Uint8Array(cw * ch);
     for (let y = 0; y < ch; y++) sub.set(g.gray.subarray((cy0 + y) * g.W + cx0, (cy0 + y) * g.W + cx0 + cw), y * cw);
-    const data = (await w.recognize(grayToCanvas(sub, cw, ch), opts, { text: true, blocks: true })).data;
+    const data = await ocrRead(w, grayToCanvas(sub, cw, ch), opts);
     let good = 0;
     for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || [])
       for (const wd of l.words || []) if (wd.confidence > 75 && /[A-Za-z0-9]{3,}/.test(wd.text)) good++;
@@ -890,7 +967,7 @@ async function readPage(file, onProg) {
     if (label) ocrProgress = (m) => { if (m.status === "recognizing text") onProg(from + (to - from) * (m.progress || 0), label); };
     const opts = { tessedit_pageseg_mode: String(psm), tessedit_char_whitelist: whitelist, preserve_interword_spaces: "1", user_defined_dpi: "300" };
     const t = performance.now();
-    try { return (await w.recognize(canvas, opts, { text: true, blocks: true })).data; }
+    try { return await ocrRead(w, canvas, opts); }
     finally { if (label) ocrProgress = null; T.reads.push([T.step || "?", psm, canvas.width + "x" + canvas.height, Math.round(performance.now() - t)]); }
   };
   /** Read the columns x0..x1 of a thresholded page. With several readers, the area is cut
@@ -962,7 +1039,9 @@ async function readPage(file, onProg) {
     if (window.LL_DEBUG) console.log("[dbg] first pass rot " + rot + " region " + region + " ink " + ix0 + "-" + ix1 + " of " + page.W + " cands " + cands.length);
     return { rot, page, bin, lines, cands, score: cands.filter((c) => c.valid).length * 3 + cands.length };
   };
-  const weak = (f) => f.cands.length < 3 && f.cands.filter((c) => c.valid).length < 2;
+  // one number with a correct check digit is enough: the page is the right way up, and the
+  // second look at the number column below finds any rows this read missed
+  const weak = (f) => f.cands.length < 3 && !f.cands.some((c) => c.valid);
   mark("pass1");
   let fp = await firstPass(pref, 0.1, 0.5);
   lap("page");
@@ -975,6 +1054,13 @@ async function readPage(file, onProg) {
   }
   for (const r of Object.keys(pages)) if (Number(r) !== fp.rot) delete pages[r]; // free memory
   const imgW = img.width || img.naturalWidth, imgH = img.height || img.naturalHeight;
+  let thumb = "";
+  try { // a small preview: showing the full photo costs ~50 MB of memory per page
+    const k = 240 / Math.max(imgW, imgH), c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(imgW * k)); c.height = Math.max(1, Math.round(imgH * k));
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    thumb = c.toDataURL("image/jpeg", 0.7);
+  } catch (e) {}
   if (img.close) img.close();
   if (fp.cands.length) { try { localStorage.setItem(ROT_KEY, String(fp.rot)); } catch (e) {} }
   const page = fp.page, bin = fp.bin;
@@ -1042,7 +1128,7 @@ async function readPage(file, onProg) {
   const counts = await readCounts(page, bin, cands, lines, recog, (f) => onProg(0.6 + 0.15 * f, "Reading kolli…"), pool);
   lap("kolli");
   mark("fix");
-  const meta = { w: imgW, h: imgH, counts: counts.found || "" };
+  const meta = { w: imgW, h: imgH, counts: counts.found || "", thumb };
   const countOf = new Map(cands.map((c, i) => [c, counts[i]]));
   const kolli = counts.map((x) => (x.cs === "kolli" ? x.c : null)), paller = counts.map((x) => (x.cs === "paller" ? x.c : null));
   if (window.LL_DEBUG) {
@@ -1099,7 +1185,7 @@ async function readPage(file, onProg) {
     done++;
     if (window.LL_DEBUG) console.log("[ocr] row", c.digits, "votes", JSON.stringify(votes), "fixed", fixed, "partial", partial);
     if (fixed) return { n: fixed, o, valid: true, ...cnt };
-    if (partial) return { n: partial, o, valid: true, partial: true, ...cnt };
+    if (partial) return { n: G.storable(partial), o, valid: true, partial: true, ...cnt };
     return { n: c.digits, o, valid: false, alt: c.conflict || null, crop: crop.canvas.toDataURL("image/jpeg", 0.85), ...cnt };
   };
   // misread numbers are re-read side by side, one per free reader
@@ -1122,8 +1208,41 @@ async function readPage(file, onProg) {
 
 /* ============================ ADD LIST: draft ============================ */
 // draft.pages: [{id, url, status:'queued'|'reading'|'done'|'error', progress, msg, found}]
-// draft.items: [{id, n, o, valid, crop, page}]
-let draft = { gen: 0, pages: [], items: [] };
+// draft.items: [{id, n, o, valid, crop, pages: [numbers of the pages it was found on; 0 = typed]}]
+// draft.oldPages: pages read before the app was closed and reopened; lastNum: last page number used
+let draft = { gen: 0, pages: [], items: [], oldPages: 0, unread: 0, lastNum: 0 };
+// The numbers not saved to a location yet are kept on the phone too: Android often closes
+// the app while the camera is open. (The photos themselves are not kept.)
+const DRAFT_KEY = "loadlocator.draft.v1";
+let draftStored = false;
+function storeDraft() {
+  const unread = draft.pages.filter((p) => p.status === "queued" || p.status === "reading").length;
+  if (!draft.items.length && !unread) {
+    if (draftStored) { try { localStorage.removeItem(DRAFT_KEY); } catch (e) {} draftStored = false; }
+    return;
+  }
+  const data = (crops) => JSON.stringify({ pages: draft.oldPages + draft.pages.length - unread, unread,
+    items: draft.items.map((x) => ({ n: x.n, o: x.o, valid: x.valid, alt: x.alt, crop: crops ? x.crop : null, c: x.c, cs: x.cs, typed: x.typed })) });
+  try { localStorage.setItem(DRAFT_KEY, data(true)); draftStored = true; }
+  catch (e) { try { localStorage.setItem(DRAFT_KEY, data(false)); draftStored = true; } catch (_) {} }
+}
+/** Bring back the numbers from before the app was closed. Returns true if there were any. */
+function restoreDraft() {
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(DRAFT_KEY)); } catch (e) {}
+  if (!d || typeof d !== "object" || !Array.isArray(d.items)) return false;
+  draftStored = true;
+  for (const x of d.items) {
+    if (!x || typeof x.n !== "string" || !/^\d{7,40}$/.test(x.n)) continue;
+    const n = x.valid ? G.storable(x.n) : x.n, c = Number(x.c);
+    draft.items.push({ id: uid(), n, o: /^\d{1,10}$/.test(x.o || "") ? x.o : "", valid: !!x.valid,
+      alt: /^\d{7,40}$/.test(x.alt || "") ? x.alt : null, crop: /^data:image\/jpeg;base64,/.test(x.crop || "") ? x.crop : null,
+      pages: [0], c: Number.isInteger(c) && c >= 1 && c <= 999 ? c : 1, cs: ["kolli", "paller", "manual"].includes(x.cs) ? x.cs : "",
+      typed: typeof x.typed === "string" ? x.typed.slice(0, 30) : undefined });
+  }
+  draft.oldPages = Math.max(0, Number(d.pages) || 0); draft.unread = Math.max(0, Number(d.unread) || 0);
+  return draft.items.length > 0 || draft.unread > 0;
+}
 let queue = Promise.resolve();
 
 function addFiles(files) {
@@ -1131,7 +1250,7 @@ function addFiles(files) {
   $("addDone").hidden = true; $("addWork").hidden = false;
   for (const f of files) {
     if (!/^image\//.test(f.type || "image/")) continue;
-    const p = { id: uid(), url: URL.createObjectURL(f), file: f, status: "queued", progress: 0, msg: "Waiting…", found: 0, num: draft.pages.length + 1 };
+    const p = { id: uid(), url: URL.createObjectURL(f), file: f, status: "queued", progress: 0, msg: "Waiting…", found: 0, num: ++draft.lastNum };
     draft.pages.push(p);
     const gen = draft.gen;
     queue = queue.then(() => processPage(p, f, gen)).catch(() => {});
@@ -1154,9 +1273,10 @@ async function processPage(p, file, gen) {
       if (twin) { // same number already found (e.g. same page photographed twice): keep the fuller read
         if (!G.isValidNumber(twin.n) && G.isValidNumber(r.n)) { twin.n = r.n; twin.o = twin.o || r.o; }
         if (!twin.cs && r.cs) { twin.c = r.c; twin.cs = r.cs; }
+        if (!twin.pages.includes(p.num)) twin.pages.push(p.num);
         dup++; continue;
       }
-      draft.items.push({ id: uid(), n: r.n, o: r.o, valid: r.valid, alt: r.alt || null, crop: r.crop || null, page: p.num, c: r.c || 1, cs: r.cs || "" });
+      draft.items.push({ id: uid(), n: r.n, o: r.o, valid: r.valid, alt: r.alt || null, crop: r.crop || null, pages: [p.num], c: r.c || 1, cs: r.cs || "" });
       added++;
     }
     p.status = "done"; p.found = added; p.progress = 1;
@@ -1168,6 +1288,7 @@ async function processPage(p, file, gen) {
     const m = res.meta || {};
     p.size = m.w ? `${m.w}×${m.h}` : "";
     p.times = m.times || "";
+    p.thumb = m.thumb || "";
     p.secs = ((Date.now() - t0) / 1000).toFixed(1);
     if (res.length && !m.counts) {
       p.warn = "Kolli numbers (bold, underlined) not found on this photo, so every count is set to 1 (tap a count to change it). " +
@@ -1193,7 +1314,8 @@ function renderPages() {
   const ol = $("pages"); ol.innerHTML = "";
   for (const p of draft.pages) {
     const li = el("li"); li.dataset.page = p.id;
-    const img = el("img"); img.src = p.url; img.alt = "Page " + p.num;
+    const img = el(p.thumb ? "img" : "div", "p-img");
+    if (p.thumb) { img.src = p.thumb; img.alt = "Page " + p.num; }
     const main = el("div", "p-main");
     main.append(el("div", "p-title", "Page " + p.num + (p.secs ? `  ·  read in ${p.secs} s` : "")), el("div", "p-status" + (p.bad ? " bad" : ""), p.msg));
     if (p.size) main.append(el("div", "p-size", `photo ${p.size} px`));
@@ -1223,17 +1345,25 @@ function renderPages() {
   }
 }
 function removePage(p) {
-  const n = draft.items.filter((x) => x.page === p.num).length;
+  const only = (x) => x.pages.length === 1 && x.pages[0] === p.num; // not found on another photo too
+  const n = draft.items.filter(only).length;
   if (n && !confirm(`Remove page ${p.num} and its ${n} number${n === 1 ? "" : "s"}?`)) return;
-  draft.items = draft.items.filter((x) => x.page !== p.num);
+  draft.items = draft.items.filter((x) => !only(x));
+  for (const x of draft.items) x.pages = x.pages.filter((k) => k !== p.num);
   draft.pages = draft.pages.filter((x) => x !== p);
   URL.revokeObjectURL(p.url);
   renderDraft();
 }
 function busy() { return draft.pages.some((p) => p.status === "reading" || p.status === "queued"); }
 function renderDraft() {
+  storeDraft();
   renderPages();
-  const ol = $("draft"); ol.innerHTML = "";
+  $("draftNote").hidden = !draft.oldPages && !draft.unread;
+  $("draftNote").textContent = "The app was closed before these numbers were saved to a location; they were kept." +
+    (draft.unread ? ` ${draft.unread} photo${draft.unread === 1 ? " was" : "s were"} not read yet: take ${draft.unread === 1 ? "it" : "them"} again.` : "");
+  const ol = $("draft"), was = document.activeElement; // the correction being typed right now
+  const typing = was && ol.contains(was) && was.dataset.item ? { id: was.dataset.item, a: was.selectionStart, b: was.selectionEnd } : null;
+  ol.innerHTML = "";
   const valid = draft.items.filter((x) => x.valid).length, bad = draft.items.length - valid;
   $("draftBox").hidden = draft.items.length === 0;
   $("draftTitle").textContent = `Numbers found: ${valid}` + (bad ? ` (+${bad} to check)` : "");
@@ -1270,7 +1400,9 @@ function renderDraft() {
         : `Couldn't read this one for sure. Check the last ${G.TAIL} digits against the paper (${G.keyOf(it.n)}) and correct them.`));
       if (it.crop) { const im = el("img"); im.src = it.crop; im.alt = "Photo of the number"; box.appendChild(im); }
       const f = el("form", "manual"); f.autocomplete = "off";
-      const inp = el("input"); inp.type = "text"; inp.inputMode = "numeric"; inp.maxLength = 30; inp.value = it.alt ? "" : it.n;
+      const inp = el("input"); inp.type = "text"; inp.inputMode = "numeric"; inp.maxLength = 30; inp.value = it.typed != null ? it.typed : it.alt ? "" : it.n;
+      inp.dataset.item = it.id;
+      inp.addEventListener("input", () => { it.typed = inp.value; storeDraft(); });
       inp.placeholder = "Last " + G.TAIL + " digits (or the whole number)";
       const ok = el("button", "", "OK"); ok.type = "submit";
       f.append(inp, ok);
@@ -1283,13 +1415,15 @@ function renderDraft() {
         if (v.length > 18) { toast("Too many digits", "warn"); return; }
         if (draft.items.some((x) => x !== it && x.valid && G.sameShipment(x.n, v))) {
           draft.items = draft.items.filter((x) => x !== it); toast("That number is already in the list");
-        } else { it.n = v; it.valid = true; it.crop = null; it.alt = null; toast("OK ✓"); }
+        } else { it.n = v; it.valid = true; it.crop = null; it.alt = null; delete it.typed; toast("OK ✓"); }
         renderDraft();
       });
       box.appendChild(f); li.appendChild(box);
     }
     ol.appendChild(li);
   }
+  const again = typing && ol.querySelector(`[data-item="${typing.id}"]`);
+  if (again) { again.focus({ preventScroll: true }); try { again.setSelectionRange(typing.a, typing.b); } catch (e) {} }
   const show = draft.items.length > 0 || draft.pages.length > 0;
   $("draftActions").hidden = !show;
   const b = $("chooseLocBtn");
@@ -1299,7 +1433,7 @@ function renderDraft() {
 function discardDraft(silent) {
   if (!silent && (draft.items.length || draft.pages.length) && !confirm("Discard these pages and numbers?")) return;
   for (const p of draft.pages) URL.revokeObjectURL(p.url);
-  draft = { gen: draft.gen + 1, pages: [], items: [] };
+  draft = { gen: draft.gen + 1, pages: [], items: [], oldPages: 0, unread: 0, lastNum: 0 };
   renderDraft();
 }
 
@@ -1311,13 +1445,13 @@ $("addNumForm").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const raw = $("addNumInput").value, d = digitsOnly(raw);
   const c = G.parseScan(raw).find((x) => !x.open);
-  let n = c ? c.value : null;
+  let n = c && G.isUsable(c.value) ? c.value : null;
   if (!n && d.length >= G.TAIL && d.length <= 16) n = d;                                  // just the end of the number
-  if (!n && (d.length === 17 || d.length === 18)) { n = G.keyOf(d); toast("Check digit doesn't match — saving the last " + G.TAIL + " digits", "warn"); }
+  if (!n && (d.length === 17 || d.length === 18 || (c && d.length > 18))) { n = G.keyOf(d); toast("Check digit doesn't match — saving the last " + G.TAIL + " digits", "warn"); }
   if (!n) { toast("Type at least the last " + G.TAIL + " digits of the number", "warn"); return; }
   if (draft.items.some((x) => x.valid && G.sameShipment(x.n, n))) { toast("Already in the list", "warn"); return; }
   $("addDone").hidden = true; $("addWork").hidden = false;
-  draft.items.push({ id: uid(), n, o: "", valid: true, crop: null, page: 0, c: 1, cs: "" });
+  draft.items.push({ id: uid(), n, o: "", valid: true, crop: null, pages: [0], c: 1, cs: "" });
   $("addNumInput").value = "";
   renderDraft();
 });
@@ -1326,21 +1460,29 @@ $("chooseLocBtn").onclick = async () => {
   const bad = draft.items.length - valid.length;
   if (!valid.length) return;
   if (bad && !confirm(`${bad} number${bad === 1 ? " still needs" : "s still need"} fixing and won't be saved.\nSave the other ${valid.length} anyway?`)) return;
-  const loc = await pickLocation({ title: "Choose location", sub: `${valid.length} number${valid.length === 1 ? "" : "s"} from ${Math.max(1, draft.pages.length)} page${draft.pages.length > 1 ? "s" : ""}` });
+  const loc = await pickLocation({ title: "Choose location", sub: `${valid.length} number${valid.length === 1 ? "" : "s"} from ${pageCount()} page${pageCount() > 1 ? "s" : ""}` });
   if (!loc) return;
   saveDraft(loc, valid);
 };
+function pageCount() { return Math.max(1, draft.oldPages + draft.pages.length); }
 function saveDraft(locIn, valid) {
+  syncDb();
   const loc = touchLocation(locIn);
-  let moved = 0;
+  const items = valid.map((x) => ({ n: x.n, o: x.o || "", c: x.c || 1, cs: x.cs || "" }));
+  let moved = 0, kept = 0;
   for (const L of db.lists) {
-    L.items = L.items.filter((it) => {
-      if (valid.some((x) => G.sameShipment(x.n, it.n))) { if (L.loc !== loc) moved++; return false; }
-      return true;
+    L.items = L.items.filter((old) => {
+      const it = items.find((x) => G.sameShipment(x.n, old.n));
+      if (!it) return true;
+      // saved before (the page was photographed again): the new entry takes over its scans
+      if (L.loc !== loc) moved++;
+      if (G.got(old)) kept++;
+      G.mergeInto(it, old);
+      return false;
     });
   }
   db.lists = db.lists.filter((L) => L.items.length);
-  db.lists.push({ id: uid(), loc, t: Date.now(), pages: Math.max(1, draft.pages.length), items: valid.map((x) => ({ n: x.n, o: x.o || "", c: x.c || 1, cs: x.cs || "" })) });
+  db.lists.push({ id: uid(), loc, t: Date.now(), pages: pageCount(), items });
   const ok = persist();
   rebuildIndex();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
@@ -1349,6 +1491,7 @@ function saveDraft(locIn, valid) {
   const t = $("addDoneText"); t.textContent = "";
   t.append(document.createTextNode(`${valid.length} number${valid.length === 1 ? "" : "s"} saved to `), el("b", "", loc));
   if (moved) t.append(el("div", "hint small", `${moved} of them were on another location before and have been moved.`));
+  if (kept) t.append(el("div", "hint small", `${kept} of them had been scanned already; those scans are kept.`));
   if (!ok) t.append(el("div", "status bad", "Warning: the phone refused to store the data."));
   beep(990, 0.1); vibe(80);
 }
@@ -1429,7 +1572,9 @@ function renderSaved() {
     mv.onclick = async () => {
       const loc = await pickLocation({ title: "Move list to…", sub: `${L.items.length} numbers now at ${L.loc}`, current: L.loc });
       if (!loc) return;
-      L.loc = touchLocation(loc); L.t = Date.now(); persist(); rebuildIndex(); renderSaved(); toast("Moved to " + L.loc);
+      const T = db.lists.find((x) => x.id === L.id); // the data may have been reloaded meanwhile
+      if (!T) return;
+      T.loc = touchLocation(loc); T.t = Date.now(); persist(); rebuildIndex(); renderSaved(); toast("Moved to " + T.loc);
     };
     del.onclick = () => {
       if (!confirm(`Delete this list (${L.loc}, ${L.items.length} numbers)?`)) return;
@@ -1572,7 +1717,7 @@ $("itSetCount").onclick = () => {
 };
 
 /* ================================ start ================================ */
-renderDraft();
+if (restoreDraft()) { showTab("add"); toast("Your unsaved numbers are still here"); } else renderDraft();
 if (!window.isSecureContext) setStatus("Opened without https — the camera won't start here. You can still type numbers.", true);
 if ("serviceWorker" in navigator && window.isSecureContext) {
   window.addEventListener("load", () => { navigator.serviceWorker.register("sw.js").catch(() => {}); });
